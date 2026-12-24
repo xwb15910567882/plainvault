@@ -152,7 +152,17 @@
 
 ---
 
-## 8. 可选工具与限制
+## 8. 可选工具、延伸手册与限制
 
-- 工具入口见 [使用说明](../README.md)。同步客户端、真实备份服务和自动采集钩子均未集成。
-- **未核实范围**：本入口包尚未在真实外部多客户端（如不同桌面端/移动端同步客户端）、真实 Kopia 备份介质或公开远端环境中执行端到端验收。
+- **配套实操手册**：
+  - 独立备份与恢复 SHA-256 对账：[recovery.md](recovery.md)
+  - 换聊提示词、库外持久工作接续、固定文件名项目手工接替与五类隐私演练：[handoff.md](handoff.md)
+  - 个人信息逐项人工复核改动单模板：[personal-change.md](../vault/templates/personal-change.md)（不触发自动写入）
+- **跨平台 `current-brief` 镜像管理（推荐）**：
+  - 与保留兼容的旧入口 `python -IB offline/offline.py brief` 不同，`python -B -m ops brief` 强制使用库内相对 `source_path`，避免写入本机盘符或绝对路径：
+    - 本地查看：`python -B -m ops brief show --root vault --current projects/community/CURRENT.md`
+    - 生成镜像：`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`（同版同内容免写、冲突拒绝覆盖、保留旧版镜像不自动归档）
+    - 只读比对：`python -B -m ops brief compare --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`
+    - 本地声明：`python -B -m ops brief confirm --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录> --revision <64位大写摘要> --record <库外确认记录.json>`（仅本地人工声明，不联网、不证明云端一致）
+- **统一限制**：工具入口见 [使用说明](../README.md)。同步客户端、真实备份服务、云端自动上传和自动采集钩子均未集成。
+- **未核实范围**：本入口包尚未在真实外部多客户端（如不同桌面端/移动端同步客户端）、真实 Kopia 备份介质或公开远端环境中执行端到端验收；当前主验收环境为 Windows + Python 3.12+。

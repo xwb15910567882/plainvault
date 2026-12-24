@@ -53,7 +53,7 @@
 
 - **按需读取**：普通问答不加载知识库；任务启动首轮仅按需读取 3–5 份必要文件，不扫描全库。
 - **可选工具** 在包根目录使用 Python >= 3.12（仅标准库，零第三方依赖）：
-  - **统一只读体检与恢复对账**：`python -B -m ops doctor --root vault`、`python -B -m ops verify-restore --source <冻结源> --restored <独立恢复目录>`（完整说明与原因码见 [恢复与对账手册](docs/recovery.md)）。
+  - **统一只读体检、镜像管理与恢复对账**：`python -B -m ops doctor --root vault`、`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`、`python -B -m ops verify-restore --source <冻结源> --restored <独立恢复目录>`（完整说明与原因码见 [恢复与对账手册](docs/recovery.md) 与 [工作流手册](docs/workflow.md)）。
   - **专项工具**：先读 [离线接续](offline/README.md)、[版本管理](g1/README.md) 或 [候选整理](closeout/README.md)，按需选择。
 - **支持平台口径**：当前主验收环境为 **Windows + Python 3.12+**；代码保持跨平台标准库兼容，macOS / Linux 尚未完成实机验收。
 - **测试环境说明**：运行 `ops`、`offline`、`closeout` 测试套件需要当前工作目录允许创建和清理临时目录（`g1` 须显式指定 `--workdir`）。若在受限 Windows 沙箱中遇到临时目录 ACL 拒绝（`WinError 5`），请记录为环境权限阻断，不要降低安全检查或修改断言。
@@ -65,7 +65,7 @@
 | 模块 | 已包含 | 未包含 |
 |---|---|---|
 | 知识库与技能 | 虚构项目、接续/恢复/隐私演练手册与改动单模板 | 自动安装、跨端同步、后台采集 |
-| 运维体检与恢复对账（`ops`） | 核心入口、拆分项目三文件/单页项目、链接越界/中间联接/UNC 前置拒绝、`current-brief` 与快照报告只读聚合体检（3 条样板同级包引用标 `unverified_package_refs` 未核验）；独立恢复目录 SHA-256 逐件字节对账；参数错误固定原因码零回显 | 备份执行、同步引擎、定时注册、业务级全库恢复证明 |
+| 运维体检、镜像与恢复对账（`ops`） | 核心入口、拆分项目三文件/单页项目、链接越界/中间联接/UNC/盘根相对路径前置拒绝、`current-brief` 相对来源镜像（`show`/`compare`/`sync`/`confirm` 免写防覆盖与本地声明）及快照报告只读聚合体检（3 条样板同级包引用标 `unverified_package_refs` 未核验）；独立恢复目录 SHA-256 逐件字节对账；参数错误固定原因码零回显 | 备份执行、同步引擎、云端自动上传、定时注册、业务级全库恢复证明 |
 | G1 | 批准链查漏、换版预检、显式授权换版（逐文件替换与受限回退） | 自动归档、删除、状态落盘守护 |
 | 离线工具 | 摘要比对、快照报告检查 | 备份执行、恢复证明 |
 | 候选整理 | 本地显式导出解析、离线筛选、人工复核声明、库外隔离导出 | 后台采集、自动入库、客户端 Hook、内置 LLM/GUI |

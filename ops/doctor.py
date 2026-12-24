@@ -519,7 +519,7 @@ def run_doctor(
                 "reason": root_lex_err if root_lex_err is not None else "PREFLIGHT_ABORTED",
                 "counts": {"checked": 0},
             },
-            {"id": "projects.brief", "status": NOT_CONFIGURED, "reason": "NO_SPLIT_CURRENT", "counts": {"checked": 0}},
+            {"id": "projects.brief", "status": UNKNOWN, "reason": "PREFLIGHT_ABORTED", "counts": {"checked": 0}},
             {"id": "projects.index", "status": UNKNOWN, "reason": "PREFLIGHT_ABORTED", "counts": {"registered": 0}},
             {"id": "projects.links", "status": UNKNOWN, "reason": "PREFLIGHT_ABORTED", "counts": {"checked": 0}},
             snap_check,
@@ -534,7 +534,7 @@ def run_doctor(
     if root_err is not None or root is None:
         checks = [
             {"id": "core.entries", "status": FAIL, "reason": root_err or "INVALID_DIRECTORY", "counts": {"checked": 0}},
-            {"id": "projects.brief", "status": NOT_CONFIGURED, "reason": "NO_SPLIT_CURRENT", "counts": {"checked": 0}},
+            {"id": "projects.brief", "status": UNKNOWN, "reason": "PREFLIGHT_ABORTED", "counts": {"checked": 0}},
             {"id": "projects.index", "status": UNKNOWN, "reason": "INDEX_UNAVAILABLE", "counts": {"registered": 0}},
             {"id": "projects.links", "status": UNKNOWN, "reason": "INDEX_UNAVAILABLE", "counts": {"checked": 0}},
             snap_check,

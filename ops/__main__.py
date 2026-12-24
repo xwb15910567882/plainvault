@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime
 
+from .brief import run_brief_compare, run_brief_confirm, run_brief_show, run_brief_sync
 from .doctor import run_doctor
 from .restore import run_verify_restore
+
+_REV64_RE = re.compile(r"^[0-9A-F]{64}$")
 
 
 def _emit(payload: dict) -> None:
@@ -39,7 +43,7 @@ def _parse_aware_iso(value: str) -> datetime:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = _SafeArgumentParser(prog="python -B -m ops", description="Read-only KB operations checks")
+    parser = _SafeArgumentParser(prog="python -B -m ops", description="Read-only and controlled KB operations")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_SafeArgumentParser)
 
     doc = sub.add_parser("doctor", help="Run read-only vault health checks")
@@ -52,6 +56,30 @@ def build_parser() -> argparse.ArgumentParser:
     res = sub.add_parser("verify-restore", help="Verify byte identity of a restored snapshot directory")
     res.add_argument("--source", required=True, help="Frozen source directory")
     res.add_argument("--restored", required=True, help="Independent restored directory")
+
+    brief = sub.add_parser("brief", help="Manage local current-brief mirrors with relative source_path")
+    bsub = brief.add_subparsers(dest="brief_command", required=True, parser_class=_SafeArgumentParser)
+
+    b_show = bsub.add_parser("show", help="Render current-brief mirror to stdout (local view only)")
+    b_show.add_argument("--root", required=True, help="Explicit vault root directory")
+    b_show.add_argument("--current", required=True, help="Vault-relative path ending with CURRENT.md")
+
+    b_cmp = bsub.add_parser("compare", help="Compare CURRENT.md with mirror in --out-dir")
+    b_cmp.add_argument("--root", required=True, help="Explicit vault root directory")
+    b_cmp.add_argument("--current", required=True, help="Vault-relative path ending with CURRENT.md")
+    b_cmp.add_argument("--out-dir", required=True, help="External mirror directory")
+
+    b_sync = bsub.add_parser("sync", help="Write a new local mirror file without overwriting conflicts")
+    b_sync.add_argument("--root", required=True, help="Explicit vault root directory")
+    b_sync.add_argument("--current", required=True, help="Vault-relative path ending with CURRENT.md")
+    b_sync.add_argument("--out-dir", required=True, help="External mirror directory")
+
+    b_cfm = bsub.add_parser("confirm", help="Write a local manual confirmation declaration")
+    b_cfm.add_argument("--root", required=True, help="Explicit vault root directory")
+    b_cfm.add_argument("--current", required=True, help="Vault-relative path ending with CURRENT.md")
+    b_cfm.add_argument("--out-dir", required=True, help="External mirror directory")
+    b_cfm.add_argument("--revision", required=True, help="Full 64-character uppercase SHA-256 revision")
+    b_cfm.add_argument("--record", required=True, help="External local confirmation JSON file path")
 
     return parser
 
@@ -83,6 +111,31 @@ def main(argv: list[str] | None = None) -> int:
         payload, code = run_verify_restore(args.source, args.restored)
         _emit(payload)
         return code
+
+    if args.command == "brief":
+        if args.brief_command == "show":
+            document, warn, code = run_brief_show(args.root, args.current)
+            if code != 0 or document is None:
+                sys.stderr.write(json.dumps(warn or {"schema": 1, "status": "FAIL", "reason": "UNKNOWN"}, ensure_ascii=False, sort_keys=True) + "\n")
+                return code
+            if warn is not None:
+                sys.stderr.write(json.dumps(warn, ensure_ascii=False, sort_keys=True) + "\n")
+            sys.stdout.buffer.write(document.encode("utf-8"))
+            return 0
+        if args.brief_command == "compare":
+            payload, code = run_brief_compare(args.root, args.current, args.out_dir)
+            _emit(payload)
+            return code
+        if args.brief_command == "sync":
+            payload, code = run_brief_sync(args.root, args.current, args.out_dir)
+            _emit(payload)
+            return code
+        if args.brief_command == "confirm":
+            if not _REV64_RE.fullmatch(args.revision):
+                return _emit_arg_error("INVALID_REVISION")
+            payload, code = run_brief_confirm(args.root, args.current, args.out_dir, args.revision, args.record)
+            _emit(payload)
+            return code
 
     return _emit_arg_error("UNKNOWN_COMMAND")
 

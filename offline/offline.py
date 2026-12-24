@@ -48,23 +48,42 @@ def read_local(path):
     return path.read_bytes()
 
 
-def render(path):
-    raw = read_local(path)
+def parse_current_brief(raw: bytes, source_label: str) -> dict:
+    """Parse current-brief block and render mirror text deterministically."""
     text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     start, end = "<!-- current-brief:start -->", "<!-- current-brief:end -->"
-    if path.name != "CURRENT.md" or text.count(start) != 1 or text.count(end) != 1:
+    if text.count(start) != 1 or text.count(end) != 1:
         raise ValueError
     match = re.search(rf"(?ms)^{start}\n(.*?)\n{end}$", text)
     if not match or not match[1].strip():
         raise ValueError
     body = match[1].strip("\n")
-    revision = hashlib.sha256(body.encode()).hexdigest().upper()
-    if len(text.splitlines()) > 150 or len(raw) > 20480:
+    revision = hashlib.sha256(body.encode("utf-8")).hexdigest().upper()
+    is_long = len(text.splitlines()) > 150 or len(raw) > 20480
+    label = json.dumps(source_label, ensure_ascii=False)
+    document = (
+        f"---\ndoc_type: current_execution_mirror\nsource_path: {label}\n"
+        f"source_section: current-brief\nsource_revision_id: {revision}\n"
+        f"short_revision_id: {revision[:8]}\n---\n{body}\n"
+    )
+    return {
+        "body": body,
+        "source_path": source_label,
+        "source_revision_id": revision,
+        "short_revision_id": revision[:8],
+        "is_long": is_long,
+        "document": document,
+    }
+
+
+def render(path):
+    raw = read_local(path)
+    if path.name != "CURRENT.md":
+        raise ValueError
+    parsed = parse_current_brief(raw, path.as_posix())
+    if parsed["is_long"]:
         print("LONG_CURRENT: review manually", file=sys.stderr)
-    label = json.dumps(path.as_posix(), ensure_ascii=False)
-    return (f"---\ndoc_type: current_execution_mirror\nsource_path: {label}\n"
-            f"source_section: current-brief\nsource_revision_id: {revision}\n"
-            f"short_revision_id: {revision[:8]}\n---\n{body}\n")
+    return parsed["document"]
 
 
 def snapshot(report, source, days, now):
