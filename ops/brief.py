@@ -1,8 +1,14 @@
 """Cross-platform `current-brief` mirror management (`python -B -m ops brief`).
 
-Enforces strict in-vault relative `source_path` labels so generated mirrors and
-local confirmation records never leak host drive letters, usernames, or absolute
-paths. Never uploads to cloud services or automatically archives/moves old mirrors.
+Protection boundary:
+- Metadata `source_path` uses a normalized in-vault POSIX relative path so the
+  tool itself does not inject host drive letters or absolute root paths.
+- Deterministic guards reject obvious host paths, UNC prefixes, home paths, and
+  private config directory segments in `source_path` and brief body without
+  rewriting source files or changing the legacy SHA-256 algorithm.
+- Rule-based checks are NOT an automatic redaction guarantee. Operators must
+  still review relative project names and brief contents manually before sharing.
+- Never uploads to cloud services or automatically archives/moves old mirrors.
 """
 
 from __future__ import annotations
@@ -34,8 +40,31 @@ from . import (
 _REV64_RE = re.compile(r"^[0-9A-F]{64}$")
 _MAX_READ_BYTES = 2 * 1024 * 1024
 
-# Optional test hook invoked right before final publish after temp fsync/readback.
+# Deterministic private-path guards (aid only; NOT an automatic redaction guarantee).
+_WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]")
+_UNC_IN_TEXT_RE = re.compile(r"(?<!:)(?:\\\\|//|\\/|/\\)[A-Za-z0-9_.-]+[\\/][A-Za-z0-9_.-]+")
+_POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:/Users/|/home/|/root/|~/)[A-Za-z0-9._-]+")
+_PRIVATE_SEGMENTS = frozenset({
+    "users",
+    "appdata",
+    "localappdata",
+    "roaming",
+    "documents and settings",
+    ".codex",
+    ".gemini",
+    ".dsh",
+    ".obsidian",
+    ".ssh",
+    ".aws",
+})
+_PRIVATE_SEG_IN_TEXT_RE = re.compile(
+    r"(?:^|[\\/\s\"'`(])(users|appdata|localappdata|roaming|documents and settings|\.codex|\.gemini|\.dsh|\.obsidian|\.ssh|\.aws)(?:[\\/]|$)",
+    re.I,
+)
+
+# Optional test hooks invoked right before final publish after temp fsync/readback.
 _before_publish_hook: Callable[[], None] | None = None
+_before_confirm_publish_hook: Callable[[], None] | None = None
 
 
 def _lexical_path_error(path_str: str) -> str | None:
@@ -65,9 +94,11 @@ def _normalize_text(raw: bytes) -> str:
 
 
 def _validate_current_rel(current_rel: str) -> tuple[Path | None, str | None]:
-    """Validate that --current is a safe in-vault relative path ending with CURRENT.md."""
+    """Lexically validate --current BEFORE any filesystem IO."""
     if not isinstance(current_rel, str) or not current_rel.strip():
         return None, "INVALID_CURRENT_PATH"
+    if is_unc_or_device_path(current_rel):
+        return None, "UNC_PATH_REJECTED"
     if has_control_chars(current_rel):
         return None, "INVALID_CURRENT_PATH"
     if any(ch in current_rel for ch in ("\\", ":", "%", "#", "?")):
@@ -84,6 +115,27 @@ def _validate_current_rel(current_rel: str) -> tuple[Path | None, str | None]:
     if label.startswith("/") or ":" in label or "\\" in label or ".." in label.split("/"):
         return None, "INVALID_CURRENT_PATH"
     return rel_path, None
+
+
+def _has_private_path_in_source(source_rel: str) -> bool:
+    for seg in source_rel.split("/"):
+        if seg.lower() in _PRIVATE_SEGMENTS:
+            return True
+    return False
+
+
+def _has_private_path_in_body(body: str) -> bool:
+    if _WIN_DRIVE_PATH_RE.search(body):
+        return True
+    if _POSIX_HOME_RE.search(body):
+        return True
+    # Ignore URLs with explicit scheme like https://host/path before scanning UNC patterns.
+    without_urls = re.sub(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s)\]>]+", " ", body)
+    if _UNC_IN_TEXT_RE.search(without_urls):
+        return True
+    if _PRIVATE_SEG_IN_TEXT_RE.search(without_urls):
+        return True
+    return False
 
 
 def _read_regular_bytes(path: Path) -> tuple[bytes | None, str | None]:
@@ -105,10 +157,7 @@ def _read_regular_bytes(path: Path) -> tuple[bytes | None, str | None]:
         return None, "UNREADABLE_FILE"
 
 
-def _load_source_brief(root_resolved: Path, current_rel: str) -> tuple[dict | None, Path | None, str | None]:
-    rel_path, rel_err = _validate_current_rel(current_rel)
-    if rel_err is not None or rel_path is None:
-        return None, None, rel_err or "INVALID_CURRENT_PATH"
+def _load_source_brief(root_resolved: Path, rel_path: Path) -> tuple[dict | None, Path | None, str | None]:
     target = root_resolved / rel_path
     link_err = check_no_links_up_to(root_resolved, target)
     if link_err is not None:
@@ -116,10 +165,15 @@ def _load_source_brief(root_resolved: Path, current_rel: str) -> tuple[dict | No
     raw, read_err = _read_regular_bytes(target)
     if read_err is not None or raw is None:
         return None, None, "CURRENT_UNVERIFIED" if read_err == "FILE_MISSING" else read_err
+    source_label = rel_path.as_posix()
+    if _has_private_path_in_source(source_label):
+        return None, None, "PRIVATE_PATH_DETECTED"
     try:
-        parsed = parse_current_brief(raw, rel_path.as_posix())
+        parsed = parse_current_brief(raw, source_label)
     except (ValueError, UnicodeDecodeError):
         return None, None, "INVALID_CURRENT_MARKERS"
+    if _has_private_path_in_body(parsed["body"]):
+        return None, None, "PRIVATE_PATH_DETECTED"
     return parsed, target, None
 
 
@@ -188,6 +242,20 @@ def _remove_temp(tmp: Path | None) -> None:
         pass
 
 
+def _publish_exclusive(tmp: Path, target: Path, conflict_reason: str) -> tuple[bool, str | None]:
+    """Atomically publish tmp -> target ONLY if target does not exist.
+
+    Never falls back to overwriting os.replace(). Returns (published, err_reason).
+    """
+    try:
+        os.link(tmp, target)
+        return True, None
+    except FileExistsError:
+        return False, conflict_reason
+    except OSError:
+        return False, "EXCLUSIVE_PUBLISH_UNSUPPORTED"
+
+
 def run_brief_show(root_str: str, current_rel: str) -> tuple[str | None, dict | None, int]:
     """Render `current-brief` using an in-vault relative source_path (stdout-only).
 
@@ -197,11 +265,16 @@ def run_brief_show(root_str: str, current_rel: str) -> tuple[str | None, dict | 
     if lex_err is not None:
         err_payload, code = _fail(lex_err)
         return None, err_payload, code
+    rel_path, rel_err = _validate_current_rel(current_rel)
+    if rel_err is not None or rel_path is None:
+        err_payload, code = _fail(rel_err or "INVALID_CURRENT_PATH")
+        return None, err_payload, code
+
     root, root_err = validate_safe_dir(root_str)
     if root_err is not None or root is None:
         err_payload, code = _fail(root_err or "INVALID_DIRECTORY")
         return None, err_payload, code
-    parsed, _target, err = _load_source_brief(root, current_rel)
+    parsed, _target, err = _load_source_brief(root, rel_path)
     if err is not None or parsed is None:
         err_payload, code = _fail(err or "CURRENT_UNVERIFIED")
         return None, err_payload, code
@@ -214,13 +287,17 @@ def run_brief_compare(root_str: str, current_rel: str, out_dir_str: str) -> tupl
     lex_err = _preflight_paths([root_str, out_dir_str])
     if lex_err is not None:
         return _fail(lex_err, match=False)
+    rel_path, rel_err = _validate_current_rel(current_rel)
+    if rel_err is not None or rel_path is None:
+        return _fail(rel_err or "INVALID_CURRENT_PATH", match=False)
+
     root, root_err = validate_safe_dir(root_str)
     if root_err is not None or root is None:
         return _fail(root_err or "INVALID_DIRECTORY", match=False)
     out_dir, out_err = _validate_out_dir_isolated(root, out_dir_str)
     if out_err is not None or out_dir is None:
         return _fail(out_err or "INVALID_OUTPUT_DIR", match=False)
-    parsed, _src_path, err = _load_source_brief(root, current_rel)
+    parsed, _src_path, err = _load_source_brief(root, rel_path)
     if err is not None or parsed is None:
         return _fail(err or "CURRENT_UNVERIFIED", match=False)
 
@@ -253,16 +330,20 @@ def run_brief_sync(root_str: str, current_rel: str, out_dir_str: str) -> tuple[d
     """Generate a new local mirror file in --out-dir without overwriting conflicts."""
     lex_err = _preflight_paths([root_str, out_dir_str])
     if lex_err is not None:
-        return _fail(lex_err, written=False)
+        return _fail(lex_err, written=False, published=False, readback_verified=False)
+    rel_path, rel_err = _validate_current_rel(current_rel)
+    if rel_err is not None or rel_path is None:
+        return _fail(rel_err or "INVALID_CURRENT_PATH", written=False, published=False, readback_verified=False)
+
     root, root_err = validate_safe_dir(root_str)
     if root_err is not None or root is None:
-        return _fail(root_err or "INVALID_DIRECTORY", written=False)
+        return _fail(root_err or "INVALID_DIRECTORY", written=False, published=False, readback_verified=False)
     out_dir, out_err = _validate_out_dir_isolated(root, out_dir_str)
     if out_err is not None or out_dir is None:
-        return _fail(out_err or "INVALID_OUTPUT_DIR", written=False)
-    parsed, _src_path, err = _load_source_brief(root, current_rel)
+        return _fail(out_err or "INVALID_OUTPUT_DIR", written=False, published=False, readback_verified=False)
+    parsed, _src_path, err = _load_source_brief(root, rel_path)
     if err is not None or parsed is None:
-        return _fail(err or "CURRENT_UNVERIFIED", written=False)
+        return _fail(err or "CURRENT_UNVERIFIED", written=False, published=False, readback_verified=False)
 
     short_rev = parsed["short_revision_id"]
     full_rev = parsed["source_revision_id"]
@@ -270,15 +351,15 @@ def run_brief_sync(root_str: str, current_rel: str, out_dir_str: str) -> tuple[d
     target = _mirror_path(out_dir, short_rev)
 
     if is_reparse_or_link(target):
-        return _fail("UNSAFE_LINK_DETECTED", written=False)
+        return _fail("UNSAFE_LINK_DETECTED", written=False, published=False, readback_verified=False)
     if target.exists():
         raw_existing, read_err = _read_regular_bytes(target)
         if read_err is not None or raw_existing is None:
-            return _fail(read_err or "UNREADABLE_FILE", written=False)
+            return _fail(read_err or "UNREADABLE_FILE", written=False, published=False, readback_verified=False)
         try:
             existing_norm = _normalize_text(raw_existing)
         except UnicodeDecodeError:
-            return _fail("POINTER_MISMATCH", written=False, short_revision_id=short_rev)
+            return _fail("POINTER_MISMATCH", written=False, published=False, readback_verified=False, short_revision_id=short_rev)
         if existing_norm == parsed["document"]:
             status = WARN if parsed["is_long"] else PASS
             reason = "LONG_CURRENT" if parsed["is_long"] else "ALREADY_SYNCED"
@@ -287,40 +368,42 @@ def run_brief_sync(root_str: str, current_rel: str, out_dir_str: str) -> tuple[d
                 "status": status,
                 "reason": reason,
                 "written": False,
+                "published": False,
+                "readback_verified": True,
                 "short_revision_id": short_rev,
                 "source_revision_id": full_rev,
                 "long_current": parsed["is_long"],
             }, exit_code_for(status)
-        return _fail("POINTER_MISMATCH", written=False, short_revision_id=short_rev)
+        return _fail("POINTER_MISMATCH", written=False, published=False, readback_verified=False, short_revision_id=short_rev)
 
     tmp, write_err = _write_temp_and_verify(out_dir, "brief", doc_bytes)
     if write_err is not None or tmp is None:
-        return _fail(write_err or "WRITE_FAILED", written=False)
+        return _fail(write_err or "WRITE_FAILED", written=False, published=False, readback_verified=False)
+
+    published = False
     try:
         if _before_publish_hook is not None:
             _before_publish_hook()
-        latest, _latest_path, latest_err = _load_source_brief(root, current_rel)
+        latest, _latest_path, latest_err = _load_source_brief(root, rel_path)
         if latest_err is not None or latest is None or latest["source_revision_id"] != full_rev or latest["document"] != parsed["document"]:
-            return _fail("SOURCE_CHANGED_DURING_SYNC", written=False)
+            return _fail("SOURCE_CHANGED_DURING_SYNC", written=False, published=False, readback_verified=False)
         if is_reparse_or_link(target):
-            return _fail("UNSAFE_LINK_DETECTED", written=False)
-        try:
-            os.link(tmp, target)
-        except FileExistsError:
-            return _fail("POINTER_MISMATCH", written=False, short_revision_id=short_rev)
-        except OSError:
-            if target.exists():
-                return _fail("POINTER_MISMATCH", written=False, short_revision_id=short_rev)
-            os.replace(tmp, target)
-            tmp = None
-    except OSError:
-        return _fail("WRITE_FAILED", written=False)
+            return _fail("UNSAFE_LINK_DETECTED", written=False, published=False, readback_verified=False)
+        published, pub_err = _publish_exclusive(tmp, target, "POINTER_MISMATCH")
+        if not published:
+            return _fail(pub_err or "WRITE_FAILED", written=False, published=False, readback_verified=False, short_revision_id=short_rev)
     finally:
         _remove_temp(tmp)
 
     readback, rb_err = _read_regular_bytes(target)
     if rb_err is not None or readback != doc_bytes:
-        return _fail("READBACK_MISMATCH", written=False, short_revision_id=short_rev)
+        return _fail(
+            "PUBLISHED_READBACK_UNVERIFIED",
+            written=True,
+            published=True,
+            readback_verified=False,
+            short_revision_id=short_rev,
+        )
 
     status = WARN if parsed["is_long"] else PASS
     reason = "LONG_CURRENT" if parsed["is_long"] else "SYNCED"
@@ -329,6 +412,8 @@ def run_brief_sync(root_str: str, current_rel: str, out_dir_str: str) -> tuple[d
         "status": status,
         "reason": reason,
         "written": True,
+        "published": True,
+        "readback_verified": True,
         "short_revision_id": short_rev,
         "source_revision_id": full_rev,
         "long_current": parsed["is_long"],
@@ -342,42 +427,48 @@ def run_brief_confirm(
     revision: str,
     record_str: str,
 ) -> tuple[dict, int]:
-    """Record a local manual confirmation declaration after verifying source and mirror."""
+    """Create a local manual confirmation declaration without overwriting existing files."""
     lex_err = _preflight_paths([root_str, out_dir_str, record_str])
     if lex_err is not None:
-        return _fail(lex_err, recorded=False)
+        return _fail(lex_err, recorded=False, published=False, readback_verified=False)
+    rel_path, rel_err = _validate_current_rel(current_rel)
+    if rel_err is not None or rel_path is None:
+        return _fail(rel_err or "INVALID_CURRENT_PATH", recorded=False, published=False, readback_verified=False)
     if not isinstance(revision, str) or not _REV64_RE.fullmatch(revision):
-        return _fail("INVALID_REVISION", recorded=False)
+        return _fail("INVALID_REVISION", recorded=False, published=False, readback_verified=False)
 
     root, root_err = validate_safe_dir(root_str)
     if root_err is not None or root is None:
-        return _fail(root_err or "INVALID_DIRECTORY", recorded=False)
+        return _fail(root_err or "INVALID_DIRECTORY", recorded=False, published=False, readback_verified=False)
     out_dir, out_err = _validate_out_dir_isolated(root, out_dir_str)
     if out_err is not None or out_dir is None:
-        return _fail(out_err or "INVALID_OUTPUT_DIR", recorded=False)
+        return _fail(out_err or "INVALID_OUTPUT_DIR", recorded=False, published=False, readback_verified=False)
     record_path, rec_err = _validate_record_target(root, record_str)
     if rec_err is not None or record_path is None:
-        return _fail(rec_err or "INVALID_RECORD_PATH", recorded=False)
+        return _fail(rec_err or "INVALID_RECORD_PATH", recorded=False, published=False, readback_verified=False)
 
-    parsed, _src_path, err = _load_source_brief(root, current_rel)
+    parsed, _src_path, err = _load_source_brief(root, rel_path)
     if err is not None or parsed is None:
-        return _fail(err or "CURRENT_UNVERIFIED", recorded=False)
+        return _fail(err or "CURRENT_UNVERIFIED", recorded=False, published=False, readback_verified=False)
     if parsed["source_revision_id"] != revision:
-        return _fail("REVISION_MISMATCH", recorded=False)
+        return _fail("REVISION_MISMATCH", recorded=False, published=False, readback_verified=False)
 
     short_rev = parsed["short_revision_id"]
     mirror_file = _mirror_path(out_dir, short_rev)
+    if record_path.resolve(strict=False) == mirror_file.resolve(strict=False):
+        return _fail("RECORD_CONFLICTS_WITH_MIRROR", recorded=False, published=False, readback_verified=False)
+
     raw_mirror, m_err = _read_regular_bytes(mirror_file)
     if m_err == "FILE_MISSING":
-        return _fail("MIRROR_MISSING", recorded=False, short_revision_id=short_rev)
+        return _fail("MIRROR_MISSING", recorded=False, published=False, readback_verified=False, short_revision_id=short_rev)
     if m_err is not None or raw_mirror is None:
-        return _fail(m_err or "UNREADABLE_FILE", recorded=False)
+        return _fail(m_err or "UNREADABLE_FILE", recorded=False, published=False, readback_verified=False)
     try:
         mirror_norm = _normalize_text(raw_mirror)
     except UnicodeDecodeError:
-        return _fail("POINTER_MISMATCH", recorded=False, short_revision_id=short_rev)
+        return _fail("POINTER_MISMATCH", recorded=False, published=False, readback_verified=False, short_revision_id=short_rev)
     if mirror_norm != parsed["document"]:
-        return _fail("POINTER_MISMATCH", recorded=False, short_revision_id=short_rev)
+        return _fail("POINTER_MISMATCH", recorded=False, published=False, readback_verified=False, short_revision_id=short_rev)
 
     record_obj = {
         "schema": 1,
@@ -389,25 +480,54 @@ def run_brief_confirm(
     }
     record_bytes = (json.dumps(record_obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
+    if record_path.exists():
+        existing_rec, rec_read_err = _read_regular_bytes(record_path)
+        if rec_read_err is not None or existing_rec is None:
+            return _fail(rec_read_err or "UNREADABLE_FILE", recorded=False, published=False, readback_verified=False)
+        if existing_rec == record_bytes:
+            status = WARN if parsed["is_long"] else PASS
+            reason = "LONG_CURRENT" if parsed["is_long"] else "ALREADY_CONFIRMED"
+            return {
+                "schema": 1,
+                "status": status,
+                "reason": reason,
+                "recorded": False,
+                "published": False,
+                "readback_verified": True,
+                "short_revision_id": short_rev,
+                "source_revision_id": revision,
+                "long_current": parsed["is_long"],
+            }, exit_code_for(status)
+        return _fail("RECORD_CONFLICT", recorded=False, published=False, readback_verified=False, short_revision_id=short_rev)
+
     tmp, write_err = _write_temp_and_verify(record_path.parent, "confirm", record_bytes)
     if write_err is not None or tmp is None:
-        return _fail(write_err or "WRITE_FAILED", recorded=False)
+        return _fail(write_err or "WRITE_FAILED", recorded=False, published=False, readback_verified=False)
+
+    published = False
     try:
-        latest, _latest_path, latest_err = _load_source_brief(root, current_rel)
-        if latest_err is not None or latest is None or latest["source_revision_id"] != revision:
-            return _fail("SOURCE_CHANGED_DURING_CONFIRM", recorded=False)
+        if _before_confirm_publish_hook is not None:
+            _before_confirm_publish_hook()
+        latest, _latest_path, latest_err = _load_source_brief(root, rel_path)
+        if latest_err is not None or latest is None or latest["source_revision_id"] != revision or latest["document"] != parsed["document"]:
+            return _fail("SOURCE_CHANGED_DURING_CONFIRM", recorded=False, published=False, readback_verified=False)
         if is_reparse_or_link(record_path):
-            return _fail("UNSAFE_LINK_DETECTED", recorded=False)
-        os.replace(tmp, record_path)
-        tmp = None
-    except OSError:
-        return _fail("WRITE_FAILED", recorded=False)
+            return _fail("UNSAFE_LINK_DETECTED", recorded=False, published=False, readback_verified=False)
+        published, pub_err = _publish_exclusive(tmp, record_path, "RECORD_CONFLICT")
+        if not published:
+            return _fail(pub_err or "WRITE_FAILED", recorded=False, published=False, readback_verified=False, short_revision_id=short_rev)
     finally:
         _remove_temp(tmp)
 
     readback, rb_err = _read_regular_bytes(record_path)
     if rb_err is not None or readback != record_bytes:
-        return _fail("READBACK_MISMATCH", recorded=False)
+        return _fail(
+            "PUBLISHED_READBACK_UNVERIFIED",
+            recorded=True,
+            published=True,
+            readback_verified=False,
+            short_revision_id=short_rev,
+        )
 
     status = WARN if parsed["is_long"] else PASS
     reason = "LONG_CURRENT" if parsed["is_long"] else "CONFIRMED"
@@ -416,6 +536,8 @@ def run_brief_confirm(
         "status": status,
         "reason": reason,
         "recorded": True,
+        "published": True,
+        "readback_verified": True,
         "short_revision_id": short_rev,
         "source_revision_id": revision,
         "long_current": parsed["is_long"],

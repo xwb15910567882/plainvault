@@ -159,10 +159,11 @@
   - 换聊提示词、库外持久工作接续、固定文件名项目手工接替与五类隐私演练：[handoff.md](handoff.md)
   - 个人信息逐项人工复核改动单模板：[personal-change.md](../vault/templates/personal-change.md)（不触发自动写入）
 - **跨平台 `current-brief` 镜像管理（推荐）**：
-  - 与保留兼容的旧入口 `python -IB offline/offline.py brief` 不同，`python -B -m ops brief` 强制使用库内相对 `source_path`，避免写入本机盘符或绝对路径：
+  - 与保留兼容的旧入口 `python -IB offline/offline.py brief` 不同，`python -B -m ops brief` 强制使用库内相对 `source_path`，并在所有显式路径（含 `--current`）首次文件访问前执行词法预检。`--out-dir` 与 `--record` 的父目录必须已存在且不可与 `--root` 互为父子或重叠：
     - 本地查看：`python -B -m ops brief show --root vault --current projects/community/CURRENT.md`
-    - 生成镜像：`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`（同版同内容免写、冲突拒绝覆盖、保留旧版镜像不自动归档）
+    - 生成镜像：`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`（独占硬链接原子新建，同版同内容免写，冲突拒绝覆盖，文件系统不支持独占发布时明确失败不回退覆盖；保留旧版镜像不自动归档）
     - 只读比对：`python -B -m ops brief compare --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`
-    - 本地声明：`python -B -m ops brief confirm --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录> --revision <64位大写摘要> --record <库外确认记录.json>`（仅本地人工声明，不联网、不证明云端一致）
+    - 本地声明：`python -B -m ops brief confirm --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录> --revision <64位大写摘要> --record <库外确认记录.json>`（**仅允许新建**；相同声明免写，既有异内容或指向镜像一律拒绝；仅本地人工声明，不联网、不证明云端一致）
+  - **发布后回读语义与隐私边界**：若返回 `PUBLISHED_READBACK_UNVERIFIED`（`published: true`、`readback_verified: false`），表示文件已落盘但回读未核实，请人工核对现场。内置私人路径守卫仅拦截明显主机盘符、UNC、家目录及私人配置目录段，**不等于自动脱敏保证**；分享前仍须人工核验相对项目名与正文内容。
 - **统一限制**：工具入口见 [使用说明](../README.md)。同步客户端、真实备份服务、云端自动上传和自动采集钩子均未集成。
 - **未核实范围**：本入口包尚未在真实外部多客户端（如不同桌面端/移动端同步客户端）、真实 Kopia 备份介质或公开远端环境中执行端到端验收；当前主验收环境为 Windows + Python 3.12+。
