@@ -40,6 +40,10 @@ from . import (
 _REV64_RE = re.compile(r"^[0-9A-F]{64}$")
 _MAX_READ_BYTES = 2 * 1024 * 1024
 
+# Only exempt explicit http/https web URLs, stopping at whitespace, ASCII delimiters,
+# and CJK/fullwidth punctuation so trailing local paths are still inspected.
+_WEB_URL_RE = re.compile(r"\bhttps?://[^\s)\]>\"'<\u3000-\u303f\uff00-\uffef]+", re.I)
+
 # Deterministic private-path guards (aid only; NOT an automatic redaction guarantee).
 _WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]")
 _UNC_IN_TEXT_RE = re.compile(r"(?<!:)(?:\\\\|//|\\/|/\\)[^\s\\/'\"`<>()\[\]{}]+[\\/][^\s\\/'\"`<>()\[\]{}]+")
@@ -125,15 +129,15 @@ def _has_private_path_in_source(source_rel: str) -> bool:
 
 
 def _has_private_path_in_body(body: str) -> bool:
-    # Strip URLs with explicit scheme (e.g. https://example.invalid/a/b) before scanning path patterns.
-    without_urls = re.sub(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s)\]>]+", " ", body)
-    if _WIN_DRIVE_PATH_RE.search(without_urls):
+    # Exempt only explicit http/https web URLs; keep file:// and trailing prose intact.
+    without_web_urls = _WEB_URL_RE.sub(" ", body)
+    if _WIN_DRIVE_PATH_RE.search(without_web_urls):
         return True
-    if _POSIX_HOME_RE.search(without_urls):
+    if _POSIX_HOME_RE.search(without_web_urls):
         return True
-    if _UNC_IN_TEXT_RE.search(without_urls):
+    if _UNC_IN_TEXT_RE.search(without_web_urls):
         return True
-    if _PRIVATE_SEG_IN_TEXT_RE.search(without_urls):
+    if _PRIVATE_SEG_IN_TEXT_RE.search(without_web_urls):
         return True
     return False
 

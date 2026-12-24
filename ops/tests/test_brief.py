@@ -345,16 +345,21 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(p_mf["reason"], "CURRENT_UNVERIFIED")
 
     def test_private_path_guard_in_body_and_source_rel(self) -> None:
-        # 0) Ordinary URLs (including /home/ segment) must pass
+        # 0) Ordinary web URLs (including /home/ segment and CJK path) must pass
         self.current_path.write_text(
-            "<!-- current-brief:start -->\n- link: https://example.invalid/a/b and https://example.invalid/home/page\n<!-- current-brief:end -->\n",
+            "<!-- current-brief:start -->\n- link: https://example.invalid/a/b and https://example.invalid/home/page and https://example.invalid/home/文档\n<!-- current-brief:end -->\n",
             encoding="utf-8",
         )
         doc_ok, _warn_ok, code_ok = run_brief_show(str(self.vault), self.current_rel)
         self.assertEqual(code_ok, 0)
         assert doc_ok is not None
+        p_ok_sync, c_ok_sync = run_brief_sync(str(self.vault), self.current_rel, str(self.out_dir))
+        self.assertEqual(c_ok_sync, 0)
+        self.assertTrue(p_ok_sync["written"])
+        for leftover in list(self.out_dir.iterdir()):
+            leftover.unlink()
 
-        # 1) Body containing synthetic private host paths (including Unicode/Chinese) must be rejected
+        # 1) Body containing synthetic private host paths (including Unicode/Chinese, file://, and after CJK punctuation)
         body_samples = (
             "C:/Users/SYNTHETIC_ONLY/item",
             "/home/synthetic_user/notes.md",
@@ -364,6 +369,10 @@ class BriefTests(unittest.TestCase):
             "//主机/share/notes",
             "/home/示例/work",
             "~/中文/notes",
+            "~/δοκιμή/笔记",
+            "file:///C:/Users/示例/笔记",
+            "file:///home/示例/笔记",
+            "https://example.invalid/a，路径：/home/示例/笔记",
         )
         dummy_rev = "A" * 64
         for sample in body_samples:
