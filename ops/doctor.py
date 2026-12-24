@@ -1,0 +1,499 @@
+"""Read-only vault health check (`python -B -m ops doctor`)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote
+
+from offline.offline import snapshot as offline_snapshot
+
+from . import (
+    FAIL,
+    NOT_CONFIGURED,
+    PASS,
+    UNKNOWN,
+    WARN,
+    aggregate_status,
+    check_no_links_up_to,
+    exit_code_for,
+    has_control_chars,
+    is_reparse_or_link,
+    resolve_under_root,
+    strip_link_target,
+    validate_safe_dir,
+)
+
+CORE_ENTRIES = ("AGENTS.md", "AI-POLICY.md", "AI-INDEX.md")
+BRIEF_START = "<!-- current-brief:start -->"
+BRIEF_END = "<!-- current-brief:end -->"
+MAX_CURRENT_LINES = 150
+MAX_CURRENT_BYTES = 20480
+
+_FENCE_RE = re.compile(r"(?ms)^(`{3,}|~{3,})[^\n]*\n.*?^\1[ \t]*$")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]\r\n]*\]\((?:<([^<>\r\n]+)>|([^)\r\n]+))\)")
+_EXTERNAL_SCHEME_RE = re.compile(r"^(?:https?|mailto):", re.I)
+_PKG_SIBLING_LINK_RE = re.compile(r"^\.\./(?:docs|skills)/[^\s\\:]+$")
+_SPLIT_PROJECT_ENTRY_RE = re.compile(r"^(?:projects|10-项目)/([^/]+)/README\.md$")
+_SINGLE_PROJECT_ENTRY_RE = re.compile(r"^(?:projects|10-项目)/([^/]+\.md)$")
+_MAX_READ_BYTES = 2 * 1024 * 1024
+
+
+def _strip_code(text: str) -> str:
+    without_fences = _FENCE_RE.sub("", text)
+    return _INLINE_CODE_RE.sub("", without_fences)
+
+
+def _extract_links(text: str) -> list[str]:
+    stripped = _strip_code(text)
+    links: list[str] = []
+    for angle, plain in _MD_LINK_RE.findall(stripped):
+        raw = angle if angle else plain
+        links.append(raw.strip())
+    return links
+
+
+def _read_regular_utf8(path: Path) -> tuple[bytes | None, str | None, str | None]:
+    """Read a regular non-link UTF-8 file. Returns (raw_bytes, text, error_code)."""
+    if is_reparse_or_link(path):
+        return None, None, "UNSAFE_LINK_DETECTED"
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None, "FILE_MISSING"
+    except OSError:
+        return None, None, "UNREADABLE_FILE"
+    if not stat.S_ISREG(st.st_mode):
+        return None, None, "UNSAFE_FILE_TYPE"
+    if st.st_size > _MAX_READ_BYTES:
+        return None, None, "FILE_TOO_LARGE"
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, None, "UNREADABLE_FILE"
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, None, "UNREADABLE_FILE"
+    return raw, text, None
+
+
+def _is_external_or_anchor(raw_target: str) -> bool:
+    trimmed = raw_target.strip()
+    if trimmed.startswith("<") and trimmed.endswith(">"):
+        trimmed = trimmed[1:-1].strip()
+    if not trimmed or trimmed.startswith("#"):
+        return True
+    return bool(_EXTERNAL_SCHEME_RE.match(trimmed))
+
+
+def _is_allowed_package_sibling_link(raw_target: str) -> bool:
+    cleaned = strip_link_target(raw_target)
+    decoded = unquote(cleaned)
+    if has_control_chars(decoded) or "\\" in decoded or ":" in decoded:
+        return False
+    if not _PKG_SIBLING_LINK_RE.match(decoded):
+        return False
+    rest = decoded.split("/", 2)
+    if len(rest) < 3:
+        return False
+    if any(seg in ("", ".", "..") for seg in rest[2].split("/")):
+        return False
+    return True
+
+
+def _check_core_entries(root: Path) -> tuple[dict, str | None]:
+    missing = 0
+    unsafe = 0
+    unreadable = 0
+    index_text: str | None = None
+    for name in CORE_ENTRIES:
+        target = root / name
+        link_err = check_no_links_up_to(root, target)
+        if link_err is not None:
+            unsafe += 1
+            continue
+        _raw, text, err = _read_regular_utf8(target)
+        if err == "FILE_MISSING":
+            missing += 1
+        elif err in ("UNSAFE_LINK_DETECTED", "UNSAFE_FILE_TYPE"):
+            unsafe += 1
+        elif err is not None:
+            unreadable += 1
+        elif name == "AI-INDEX.md":
+            index_text = text
+
+    counts = {
+        "checked": len(CORE_ENTRIES),
+        "missing": missing,
+        "unsafe": unsafe,
+        "unreadable": unreadable,
+    }
+    if unsafe:
+        return {"id": "core.entries", "status": FAIL, "reason": "UNSAFE_LINK_DETECTED", "counts": counts}, index_text
+    if missing:
+        return {"id": "core.entries", "status": FAIL, "reason": "CORE_ENTRY_MISSING", "counts": counts}, index_text
+    if unreadable:
+        return {"id": "core.entries", "status": UNKNOWN, "reason": "UNREADABLE_FILE", "counts": counts}, index_text
+    return {"id": "core.entries", "status": PASS, "reason": "OK", "counts": counts}, index_text
+
+
+def _discover_projects(
+    root: Path,
+    index_text: str | None,
+) -> tuple[dict, list[Path], list[Path]]:
+    """Parse AI-INDEX.md for registered split and single-page projects.
+
+    Returns (check_dict, split_current_rels, project_doc_rels).
+    """
+    if index_text is None:
+        return (
+            {
+                "id": "projects.index",
+                "status": UNKNOWN,
+                "reason": "INDEX_UNAVAILABLE",
+                "counts": {"registered": 0, "split": 0, "single": 0, "missing": 0, "unsafe": 0, "unreadable": 0},
+            },
+            [],
+            [],
+        )
+
+    split_dirs: dict[str, Path] = {}
+    single_files: dict[str, Path] = {}
+    unsafe = 0
+    escaped = 0
+
+    for raw_target in _extract_links(index_text):
+        if _is_external_or_anchor(raw_target):
+            continue
+        if _is_allowed_package_sibling_link(raw_target):
+            continue
+        resolved, err = resolve_under_root(root, Path("AI-INDEX.md"), raw_target)
+        if err == "PATH_ESCAPE":
+            escaped += 1
+            continue
+        if err == "UNSAFE_LINK_DETECTED":
+            unsafe += 1
+            continue
+        if err is not None or resolved is None:
+            continue
+        rel_posix = resolved.relative_to(root).as_posix()
+        m_split = _SPLIT_PROJECT_ENTRY_RE.match(rel_posix)
+        if m_split:
+            split_dirs[rel_posix.rsplit("/README.md", 1)[0]] = Path(rel_posix.rsplit("/README.md", 1)[0])
+            continue
+        m_single = _SINGLE_PROJECT_ENTRY_RE.match(rel_posix)
+        if m_single:
+            single_files[rel_posix] = Path(rel_posix)
+
+    missing = 0
+    unreadable = 0
+    split_current_rels: list[Path] = []
+    project_doc_rels: list[Path] = []
+
+    for proj_dir_rel in sorted(split_dirs.values(), key=lambda p: p.as_posix()):
+        readme_rel = proj_dir_rel / "README.md"
+        current_rel = proj_dir_rel / "CURRENT.md"
+        decisions_rel = proj_dir_rel / "DECISIONS.md"
+
+        for required_rel in (readme_rel, current_rel):
+            link_err = check_no_links_up_to(root, root / required_rel)
+            if link_err is not None:
+                unsafe += 1
+                continue
+            _raw, _text, err = _read_regular_utf8(root / required_rel)
+            if err == "FILE_MISSING":
+                missing += 1
+            elif err in ("UNSAFE_LINK_DETECTED", "UNSAFE_FILE_TYPE"):
+                unsafe += 1
+            elif err is not None:
+                unreadable += 1
+            else:
+                project_doc_rels.append(required_rel)
+                if required_rel == current_rel:
+                    split_current_rels.append(current_rel)
+
+        decisions_abs = root / decisions_rel
+        dec_link_err = check_no_links_up_to(root, decisions_abs)
+        if dec_link_err is not None:
+            unsafe += 1
+        elif decisions_abs.exists():
+            _raw, _text, err = _read_regular_utf8(decisions_abs)
+            if err in ("UNSAFE_LINK_DETECTED", "UNSAFE_FILE_TYPE"):
+                unsafe += 1
+            elif err is not None:
+                unreadable += 1
+            else:
+                project_doc_rels.append(decisions_rel)
+
+    for single_rel in sorted(single_files.values(), key=lambda p: p.as_posix()):
+        link_err = check_no_links_up_to(root, root / single_rel)
+        if link_err is not None:
+            unsafe += 1
+            continue
+        _raw, _text, err = _read_regular_utf8(root / single_rel)
+        if err == "FILE_MISSING":
+            missing += 1
+        elif err in ("UNSAFE_LINK_DETECTED", "UNSAFE_FILE_TYPE"):
+            unsafe += 1
+        elif err is not None:
+            unreadable += 1
+        else:
+            project_doc_rels.append(single_rel)
+
+    registered = len(split_dirs) + len(single_files)
+    counts = {
+        "registered": registered,
+        "split": len(split_dirs),
+        "single": len(single_files),
+        "missing": missing,
+        "unsafe": unsafe,
+        "escaped": escaped,
+        "unreadable": unreadable,
+    }
+    if unsafe:
+        return {"id": "projects.index", "status": FAIL, "reason": "UNSAFE_LINK_DETECTED", "counts": counts}, split_current_rels, project_doc_rels
+    if escaped:
+        return {"id": "projects.index", "status": FAIL, "reason": "PATH_ESCAPE", "counts": counts}, split_current_rels, project_doc_rels
+    if missing:
+        return {"id": "projects.index", "status": FAIL, "reason": "PROJECT_ENTRY_MISSING", "counts": counts}, split_current_rels, project_doc_rels
+    if registered == 0:
+        return {"id": "projects.index", "status": FAIL, "reason": "NO_REGISTERED_PROJECTS", "counts": counts}, split_current_rels, project_doc_rels
+    if unreadable:
+        return {"id": "projects.index", "status": UNKNOWN, "reason": "UNREADABLE_FILE", "counts": counts}, split_current_rels, project_doc_rels
+    return {"id": "projects.index", "status": PASS, "reason": "OK", "counts": counts}, split_current_rels, project_doc_rels
+
+
+def _check_links(root: Path, index_text: str | None, project_doc_rels: list[Path]) -> dict:
+    if index_text is None:
+        return {
+            "id": "projects.links",
+            "status": UNKNOWN,
+            "reason": "INDEX_UNAVAILABLE",
+            "counts": {"checked": 0, "broken": 0, "escaped": 0, "unsafe": 0, "unreadable": 0, "skipped_external": 0},
+        }
+
+    checked = 0
+    broken = 0
+    escaped = 0
+    unsafe = 0
+    unreadable = 0
+    skipped_external = 0
+
+    def _audit_target(base_rel: Path, raw_target: str, allow_pkg_sibling: bool) -> None:
+        nonlocal checked, broken, escaped, unsafe, unreadable, skipped_external
+        if _is_external_or_anchor(raw_target):
+            skipped_external += 1
+            return
+        if allow_pkg_sibling and _is_allowed_package_sibling_link(raw_target):
+            skipped_external += 1
+            return
+        checked += 1
+        resolved, err = resolve_under_root(root, base_rel, raw_target)
+        if err == "PATH_ESCAPE":
+            escaped += 1
+            return
+        if err == "UNSAFE_LINK_DETECTED":
+            unsafe += 1
+            return
+        if err is not None or resolved is None:
+            broken += 1
+            return
+        try:
+            if not resolved.exists():
+                broken += 1
+                return
+            if is_reparse_or_link(resolved):
+                unsafe += 1
+                return
+            st = os.lstat(resolved)
+            if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                unsafe += 1
+        except OSError:
+            unreadable += 1
+
+    # Check AI-INDEX.md links (never read personal/ contents).
+    for raw_target in _extract_links(index_text):
+        _audit_target(Path("AI-INDEX.md"), raw_target, allow_pkg_sibling=True)
+
+    # Check all explicit relative Markdown links inside registered project files.
+    for doc_rel in sorted(project_doc_rels, key=lambda p: p.as_posix()):
+        _raw, doc_text, err = _read_regular_utf8(root / doc_rel)
+        if err == "UNSAFE_LINK_DETECTED" or err == "UNSAFE_FILE_TYPE":
+            unsafe += 1
+            continue
+        if err is not None or doc_text is None:
+            unreadable += 1
+            continue
+        for raw_target in _extract_links(doc_text):
+            _audit_target(doc_rel, raw_target, allow_pkg_sibling=False)
+
+    counts = {
+        "checked": checked,
+        "broken": broken,
+        "escaped": escaped,
+        "unsafe": unsafe,
+        "unreadable": unreadable,
+        "skipped_external": skipped_external,
+    }
+    if unsafe:
+        return {"id": "projects.links", "status": FAIL, "reason": "UNSAFE_LINK_DETECTED", "counts": counts}
+    if escaped:
+        return {"id": "projects.links", "status": FAIL, "reason": "PATH_ESCAPE", "counts": counts}
+    if broken:
+        return {"id": "projects.links", "status": FAIL, "reason": "BROKEN_LINK", "counts": counts}
+    if unreadable:
+        return {"id": "projects.links", "status": UNKNOWN, "reason": "UNREADABLE_FILE", "counts": counts}
+    return {"id": "projects.links", "status": PASS, "reason": "OK", "counts": counts}
+
+
+def _check_briefs(root: Path, split_current_rels: list[Path]) -> dict:
+    if not split_current_rels:
+        return {
+            "id": "projects.brief",
+            "status": NOT_CONFIGURED,
+            "reason": "NO_SPLIT_CURRENT",
+            "counts": {"checked": 0, "invalid": 0, "long": 0, "unsafe": 0, "unreadable": 0},
+        }
+
+    invalid = 0
+    long_count = 0
+    unsafe = 0
+    unreadable = 0
+
+    for current_rel in sorted(split_current_rels, key=lambda p: p.as_posix()):
+        raw, text, err = _read_regular_utf8(root / current_rel)
+        if err in ("UNSAFE_LINK_DETECTED", "UNSAFE_FILE_TYPE"):
+            unsafe += 1
+            continue
+        if err is not None or raw is None or text is None:
+            unreadable += 1
+            continue
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        if normalized.count(BRIEF_START) != 1 or normalized.count(BRIEF_END) != 1:
+            invalid += 1
+            continue
+        match = re.search(rf"(?ms)^{re.escape(BRIEF_START)}\n(.*?)\n{re.escape(BRIEF_END)}$", normalized)
+        if not match or not match[1].strip():
+            invalid += 1
+            continue
+        if len(normalized.splitlines()) > MAX_CURRENT_LINES or len(raw) > MAX_CURRENT_BYTES:
+            long_count += 1
+
+    counts = {
+        "checked": len(split_current_rels),
+        "invalid": invalid,
+        "long": long_count,
+        "unsafe": unsafe,
+        "unreadable": unreadable,
+    }
+    if unsafe:
+        return {"id": "projects.brief", "status": FAIL, "reason": "UNSAFE_LINK_DETECTED", "counts": counts}
+    if invalid:
+        return {"id": "projects.brief", "status": FAIL, "reason": "INVALID_CURRENT_MARKERS", "counts": counts}
+    if unreadable:
+        return {"id": "projects.brief", "status": UNKNOWN, "reason": "UNREADABLE_FILE", "counts": counts}
+    if long_count:
+        return {"id": "projects.brief", "status": WARN, "reason": "LONG_CURRENT", "counts": counts}
+    return {"id": "projects.brief", "status": PASS, "reason": "OK", "counts": counts}
+
+
+def _check_snapshot(
+    snapshot_report: str | None,
+    snapshot_source: str | None,
+    snapshot_days: int,
+    snapshot_now: datetime | None,
+) -> dict:
+    if snapshot_report is None and snapshot_source is None:
+        return {
+            "id": "snapshot.report",
+            "status": NOT_CONFIGURED,
+            "reason": "SNAPSHOT_NOT_CONFIGURED",
+            "counts": {"checked": 0},
+        }
+    report_path = Path(snapshot_report or "")
+    if is_reparse_or_link(report_path):
+        return {
+            "id": "snapshot.report",
+            "status": FAIL,
+            "reason": "UNSAFE_LINK_DETECTED",
+            "counts": {"checked": 0},
+        }
+    _raw, text, err = _read_regular_utf8(report_path)
+    if err is not None or text is None:
+        return {
+            "id": "snapshot.report",
+            "status": UNKNOWN,
+            "reason": "SNAPSHOT_REPORT_UNREADABLE",
+            "counts": {"checked": 0},
+        }
+    try:
+        parsed = json.loads(text)
+        now = snapshot_now if snapshot_now is not None else datetime.now(timezone.utc)
+        code = offline_snapshot(parsed, snapshot_source or "", snapshot_days, now)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return {
+            "id": "snapshot.report",
+            "status": UNKNOWN,
+            "reason": "UNKNOWN",
+            "counts": {"checked": 0},
+        }
+
+    status_map = {
+        "RECENT_REPORT": PASS,
+        "STALE": WARN,
+        "SNAPSHOT_ERRORS": FAIL,
+        "NO_SNAPSHOT": FAIL,
+        "UNKNOWN": UNKNOWN,
+    }
+    return {
+        "id": "snapshot.report",
+        "status": status_map.get(code, UNKNOWN),
+        "reason": code,
+        "counts": {"checked": 1},
+    }
+
+
+def run_doctor(
+    root_str: str,
+    *,
+    snapshot_report: str | None = None,
+    snapshot_source: str | None = None,
+    snapshot_days: int = 7,
+    snapshot_now: datetime | None = None,
+) -> tuple[dict, int]:
+    """Run read-only health checks on an explicit vault root.
+
+    Returns (result_dict, exit_code). Output contains only stable ids,
+    status/reason codes, and integer counts — never file contents, filenames,
+    or absolute paths.
+    """
+    root, root_err = validate_safe_dir(root_str)
+    snap_check = _check_snapshot(snapshot_report, snapshot_source, snapshot_days, snapshot_now)
+
+    if root_err is not None or root is None:
+        checks = [
+            {"id": "core.entries", "status": FAIL, "reason": root_err or "INVALID_DIRECTORY", "counts": {"checked": 0}},
+            {"id": "projects.brief", "status": NOT_CONFIGURED, "reason": "NO_SPLIT_CURRENT", "counts": {"checked": 0}},
+            {"id": "projects.index", "status": UNKNOWN, "reason": "INDEX_UNAVAILABLE", "counts": {"registered": 0}},
+            {"id": "projects.links", "status": UNKNOWN, "reason": "INDEX_UNAVAILABLE", "counts": {"checked": 0}},
+            snap_check,
+        ]
+        checks.sort(key=lambda item: item["id"])
+        overall = aggregate_status(checks)
+        return {"schema": 1, "status": overall, "checks": checks}, exit_code_for(overall)
+
+    core_check, index_text = _check_core_entries(root)
+    index_check, split_current_rels, project_doc_rels = _discover_projects(root, index_text)
+    links_check = _check_links(root, index_text, project_doc_rels)
+    brief_check = _check_briefs(root, split_current_rels)
+
+    checks = [core_check, index_check, links_check, brief_check, snap_check]
+    checks.sort(key=lambda item: item["id"])
+    overall = aggregate_status(checks)
+    return {"schema": 1, "status": overall, "checks": checks}, exit_code_for(overall)
