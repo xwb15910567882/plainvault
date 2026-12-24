@@ -44,7 +44,7 @@ python -B -X utf8 g1/receipt_inspector.py --project-root g1/examples/receipt-pro
 
 历史绝对 `Target` 只有在显式提供 `--recorded-root` 时才做映射；省略时固定返回 `recorded_target_not_mapped`，不按当前根猜测。`--path` 只接受规范的项目相对路径。
 
-### 2.4 正式发布查漏 `gap_check.py`
+### 2.4 正式发布查漏 `gap_check.py` 与显式状态持久化 `guard_state.py`
 
 显式知识库根、显式日期；首次基线可只读探测（不写文件）：
 
@@ -58,7 +58,16 @@ python -B -X utf8 g1/gap_check.py --root g1/examples/gap-check-vault --probe --t
 python -B -X utf8 g1/gap_check.py --root g1/examples/gap-check-vault --baseline g1/examples/gap-baseline.json --today 2027-01-01
 ```
 
-预期：示例为 `CHECKED`、无问题、无变更；`state_written` 为 `false`。需要保存新基线时，调用方应从输出中显式读取 `next_state` 并自行持久化（本模块不写任何状态文件）。缺回执、镜像冲突、锚点消失、文件族变化、项目移除/重新加入均保持旧基线失败封闭。
+如需由工具将 `next_state` 安全持久化到**库外显式状态文件**并实现异常去重（`new_alert`），使用 `guard_state.py`（端到端串联流程见 [docs/g1-guide.md](../docs/g1-guide.md)）：
+
+```sh
+python -B -X utf8 g1/guard_state.py --root g1/examples/gap-check-vault --state-file <库外状态.json> --today 2027-01-01 --init
+python -B -X utf8 g1/guard_state.py --root g1/examples/gap-check-vault --state-file <库外状态.json> --today 2027-01-01
+```
+
+`--init` 仅允许新建（已有文件拒绝覆盖）；损坏状态、布局不符或写入失败均返回 `STOP`（退出 `2`）并保留原文件不变。`new_alert` 仅表示出现新异常，不表示通知已送达。
+
+预期：`gap_check.py` 示例为 `CHECKED`、无问题、无变更；`state_written` 为 `false`。缺回执、镜像冲突、锚点消失、文件族变化、项目移除/重新加入均保持旧基线失败封闭。
 
 ### 2.5 换版只读预检与安全启用路径 `release_apply.py`
 

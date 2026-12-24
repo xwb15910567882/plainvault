@@ -10,6 +10,7 @@ from datetime import datetime
 
 from .brief import run_brief_compare, run_brief_confirm, run_brief_show, run_brief_sync
 from .doctor import run_doctor
+from .governance import run_check_skills, run_conflicts, run_init, run_triage_preview
 from .restore import run_verify_restore
 
 _REV64_RE = re.compile(r"^[0-9A-F]{64}$")
@@ -81,6 +82,22 @@ def build_parser() -> argparse.ArgumentParser:
     b_cfm.add_argument("--revision", required=True, help="Full 64-character uppercase SHA-256 revision")
     b_cfm.add_argument("--record", required=True, help="External local confirmation JSON file path")
 
+    tri = sub.add_parser("triage-preview", help="Read-only G2 inbox triage preview")
+    tri.add_argument("--root", required=True, help="Explicit vault root directory")
+    tri.add_argument("--inbox", default="inbox", help="Vault-relative inbox directory (default: inbox)")
+    tri.add_argument("--target-dir", help="Optional vault-relative destination directory for name-conflict check")
+    tri.add_argument("--ref-scope", action="append", help="Vault-relative file to scan for references (repeatable)")
+
+    cnf = sub.add_parser("conflicts", help="Scan filenames for sync-conflict markers")
+    cnf.add_argument("--root", required=True, help="Explicit vault root directory")
+    cnf.add_argument("--ignore-file", help="Optional external file listing known historical conflict relative paths")
+
+    sk = sub.add_parser("check-skills", help="Verify SKILLS-INDEX.md metadata and SHA-256 checksums")
+    sk.add_argument("--root", required=True, help="Explicit package root directory containing SKILLS-INDEX.md")
+
+    ini = sub.add_parser("init", help="Initialize an empty target directory with starter allowlist")
+    ini.add_argument("--target", required=True, help="Explicit existing empty target directory")
+
     return parser
 
 
@@ -136,6 +153,31 @@ def main(argv: list[str] | None = None) -> int:
             payload, code = run_brief_confirm(args.root, args.current, args.out_dir, args.revision, args.record)
             _emit(payload)
             return code
+
+    if args.command == "triage-preview":
+        payload, code = run_triage_preview(
+            args.root,
+            inbox_rel=args.inbox,
+            target_dir_rel=args.target_dir,
+            ref_scope_rels=args.ref_scope,
+        )
+        _emit(payload)
+        return code
+
+    if args.command == "conflicts":
+        payload, code = run_conflicts(args.root, ignore_file=args.ignore_file)
+        _emit(payload)
+        return code
+
+    if args.command == "check-skills":
+        payload, code = run_check_skills(args.root)
+        _emit(payload)
+        return code
+
+    if args.command == "init":
+        payload, code = run_init(args.target)
+        _emit(payload)
+        return code
 
     return _emit_arg_error("UNKNOWN_COMMAND")
 

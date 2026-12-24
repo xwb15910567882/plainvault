@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,7 @@ REPO_ROOT = G1_DIR.parent
 sys.path.insert(0, str(G1_DIR))
 
 import gap_check  # noqa: E402
+import guard_state  # noqa: E402
 import nomination  # noqa: E402
 import receipt_inspector  # noqa: E402
 import rehearsal  # noqa: E402
@@ -1237,6 +1239,25 @@ class ReleaseApplyTests(IsolatedCase):
         lock.unlink()
         self.assertEqual({k: v[1] for k, v in snap.items()}, contents(root))
 
+    def test_third_party_update_not_overwritten_on_rollback(self):
+        root, req, backup = self.setup_project("third-party-rollback", style="kb")
+        af = req["approval_file"]
+        approval_path = root / af
+        original_replace = os.replace
+        third_party_bytes = b"# third party concurrent edit\n"
+
+        def tamper_approval_then_fail_current(src, dst):
+            if Path(dst) == root / "CURRENT.md":
+                approval_path.write_bytes(third_party_bytes)
+                raise OSError("模拟 CURRENT 写入失败")
+            return original_replace(src, dst)
+
+        with mock.patch.object(release_apply.os, "replace", side_effect=tamper_approval_then_fail_current):
+            with self.assertRaisesRegex(ValueError, "人工恢复项.*" + re.escape(af)):
+                release_apply.publish(root, req, apply=True, backup_root=backup, today=self.TODAY)
+        self.assertEqual(approval_path.read_bytes(), third_party_bytes)
+        self.assertFalse((backup / "G1-通用发布" / "正在发布.lock").exists())
+
     def test_path_helpers_and_cli_example_apply_copy(self):
         root, req, backup = self.setup_project("helpers")
         for bad in (
@@ -1419,6 +1440,125 @@ class RehearsalTests(IsolatedCase):
         self.assertEqual(ex_before, snapshot(example))
 
 
+class GuardStateTests(IsolatedCase):
+    def _build_vault(self, name: str) -> Path:
+        vault = self.work / name
+        shutil.copytree(G1_DIR / "examples" / "gap-check-vault", vault)
+        return vault
+
+    def test_init_no_reset_dedup_recovery_and_corrupt_stop(self):
+        vault = self._build_vault("vault")
+        state_file = self.work / "guard-state.json"
+
+        # 1) --init creates state file
+        out_init, code_init = guard_state.run_guard_state(
+            str(vault), str(state_file), "2027-01-01", init=True
+        )
+        self.assertEqual(code_init, 0)
+        self.assertEqual(out_init["status"], "BASELINE")
+        self.assertTrue(out_init["state_written"])
+        self.assertFalse(out_init["new_alert_means_delivery"])
+        self.assertFalse(out_init["can_move"])
+        init_bytes = state_file.read_bytes()
+
+        # 2) Second --init refuses and keeps original file unchanged
+        out_dup, code_dup = guard_state.run_guard_state(
+            str(vault), str(state_file), "2027-01-02", init=True
+        )
+        self.assertEqual(code_dup, 2)
+        self.assertEqual(out_dup["reason"], "STATE_ALREADY_EXISTS")
+        self.assertEqual(state_file.read_bytes(), init_bytes)
+
+        # 3) Inject broken/missing anchor -> first alert new_alert=True, trusted baseline preserved
+        proj = vault / "10-项目" / "虚构报名"
+        cur = proj / "CURRENT.md"
+        orig_cur = cur.read_text(encoding="utf-8")
+        cur.write_text(orig_cur.replace("报名说明-V1.1.md", "报名说明-V9.9.md"), encoding="utf-8")
+
+        out_a1, code_a1 = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-03")
+        self.assertEqual(code_a1, 1)
+        self.assertTrue(out_a1["new_alert"])
+        self.assertTrue(out_a1["issues"])
+        saved_after_a1 = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertIn("V1.1", json.dumps(saved_after_a1["trusted"], ensure_ascii=False))
+
+        # 4) Same alert again -> new_alert=False (dedup)
+        out_a2, code_a2 = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-04")
+        self.assertEqual(code_a2, 1)
+        self.assertFalse(out_a2["new_alert"])
+
+        # 5) Recover -> CHECKED, then recur -> new_alert=True again
+        cur.write_text(orig_cur, encoding="utf-8")
+        out_ok, code_ok = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-05")
+        self.assertEqual(code_ok, 0)
+        self.assertEqual(out_ok["status"], "CHECKED")
+        self.assertFalse(out_ok["new_alert"])
+
+        cur.write_text(orig_cur.replace("报名说明-V1.1.md", "报名说明-V9.9.md"), encoding="utf-8")
+        out_re, code_re = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-06")
+        self.assertEqual(code_re, 1)
+        self.assertTrue(out_re["new_alert"])
+        cur.write_text(orig_cur, encoding="utf-8")
+
+        # 6) Replace failure keeps previous state file intact
+        valid_bytes = state_file.read_bytes()
+        with mock.patch.object(guard_state.os, "replace", side_effect=OSError("disk error")):
+            out_wf, code_wf = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-07")
+        self.assertEqual(code_wf, 2)
+        self.assertEqual(out_wf["reason"], "STATE_WRITE_FAILED")
+        self.assertEqual(state_file.read_bytes(), valid_bytes)
+
+        # 7) Layout mismatch -> STOP, keep original state intact
+        out_lm, code_lm = guard_state.run_guard_state(
+            str(vault), str(state_file), "2027-01-07", layout="community"
+        )
+        self.assertEqual(code_lm, 2)
+        self.assertEqual(out_lm["reason"], "STATE_INVALID")
+        self.assertEqual(state_file.read_bytes(), valid_bytes)
+
+        # 8) Corrupt state JSON -> STOP, never silently reset
+        state_file.write_bytes(b"{broken-json")
+        out_bad, code_bad = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-08")
+        self.assertEqual(code_bad, 2)
+        self.assertEqual(out_bad["reason"], "STATE_INVALID")
+        self.assertEqual(state_file.read_bytes(), b"{broken-json")
+
+    def test_state_isolation_unc_and_windows_junction(self):
+        vault = self._build_vault("vault-iso")
+        # State inside vault rejected
+        out_in, code_in = guard_state.run_guard_state(
+            str(vault), str(vault / "state.json"), "2027-01-01", init=True
+        )
+        self.assertEqual(code_in, 2)
+        self.assertEqual(out_in["reason"], "STATE_INSIDE_VAULT")
+
+        # UNC variants rejected with zero lstat
+        for bad in (r"\\192.0.2.1\share\x", "//192.0.2.1/share/x", "/\\example.invalid/x", "\\/example.invalid/x"):
+            with mock.patch("os.lstat", side_effect=AssertionError("lstat must not run for UNC")) as m_lstat:
+                out_u, code_u = guard_state.run_guard_state(str(vault), bad, "2027-01-01", init=True)
+                self.assertEqual(code_u, 2)
+                self.assertEqual(out_u["reason"], "UNC_PATH_REJECTED")
+                self.assertEqual(m_lstat.call_count, 0)
+
+        # Real Windows junction check
+        if os.name == "nt":
+            real_dir = self.work / "real-state-dir"
+            real_dir.mkdir()
+            junc = self.work / "junc-state"
+            mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(real_dir)], capture_output=True, text=True)
+            if mk.returncode != 0:
+                self.skipTest(f"mklink /J unavailable: {mk.returncode}")
+            try:
+                out_j, code_j = guard_state.run_guard_state(
+                    str(vault), str(junc / "state.json"), "2027-01-01", init=True
+                )
+                self.assertEqual(code_j, 2)
+                self.assertEqual(out_j["reason"], "UNSAFE_LINK_DETECTED")
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True)
+                self.assertFalse(junc.exists())
+
+
 class SafetyStaticTests(unittest.TestCase):
     MODULES = (
         "approval.py",
@@ -1426,6 +1566,7 @@ class SafetyStaticTests(unittest.TestCase):
         "temp_cards.py",
         "receipt_inspector.py",
         "gap_check.py",
+        "guard_state.py",
         "release_apply.py",
         "rehearsal.py",
     )

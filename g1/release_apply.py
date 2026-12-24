@@ -420,6 +420,7 @@ def publish(
             )
         except BaseException:
             # 只回滚本次已写且仍等于本次写入字节的文件，不覆盖第三方更新。
+            skipped_third_party: list[str] = []
             try:
                 for s in reversed(done):
                     if regular(paths[s]) == new_bytes[s]:
@@ -434,10 +435,17 @@ def publish(
                         finally:
                             if tmp.exists():
                                 tmp.unlink()
+                    else:
+                        skipped_third_party.append(s)
             except Exception as rollback_error:
                 raise ValueError(
                     "回退失败：" + str(rollback_error) + "；人工核对备份"
                 ) from rollback_error
+            if skipped_third_party:
+                raise ValueError(
+                    "检测到第三方更新，未覆盖以下目标，列为人工恢复项："
+                    + ", ".join(sorted(skipped_third_party))
+                )
             raise
         return dict(
             plan,

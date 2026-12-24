@@ -17,20 +17,25 @@
 
 ```text
 ./
-├── ops/                                       # 统一只读运维体检与恢复字节对账（Python 3.12 标准库）
+├── ops/                                       # 统一运维体检、镜像管理、G2 预览、冲突巡检、技能核验与初始化（Python 3.12 标准库）
 ├── offline/
-├── g1/
+├── g1/                                        # 生命周期提名、查漏、状态持久化包装 guard_state.py 与受控换版
 ├── closeout/
+├── SKILLS-INDEX.md                            # 技能元数据、MIT 许可与 SHA-256 校验索引
 ├── README.md                                  # 本文件：包说明与快速开始
 ├── docs/
 │   ├── workflow.md                            # 新用户、G2 分流、跨助手冷启动与权限失败演练手册
 │   ├── recovery.md                            # 独立备份、快照报告核查与恢复 SHA-256 对账手册
-│   └── handoff.md                             # 换聊模板、库外持久工作接续与五类隐私演练手册
+│   ├── handoff.md                             # 换聊模板、库外持久工作接续与五类隐私演练手册
+│   ├── sync-and-schedule.md                   # 多端同步隔离、冲突巡检与跨平台定时手动配置参考
+│   └── g1-guide.md                            # G1 端到端串联使用指南
 ├── skills/
 │   ├── knowledge-system-workflow/SKILL.md     # 知识库协同与轻量接力技能（通用适配版）
 │   └── project-governance-workflow/SKILL.md   # 既有项目治理优化技能（通用适配版）
 └── vault/                                     # 最小可运行知识库骨架（纯虚构示例）
     ├── AGENTS.md                              # 根入口（所有助手冷启动首读）
+    ├── CLAUDE.md                              # CLAUDE 薄入口（跳转至同目录三入口）
+    ├── COPY_TO_YOUR_AGENT.md                  # 通用客户端可复制提示词入口
     ├── AI-POLICY.md                           # 通用治理、隐私分级与读写边界规则
     ├── AI-INDEX.md                            # 唯一权威导航索引
     ├── inbox/                                 # G2 收件与只读分流示例区
@@ -53,7 +58,7 @@
 
 - **按需读取**：普通问答不加载知识库；任务启动首轮仅按需读取 3–5 份必要文件，不扫描全库。
 - **可选工具** 在包根目录使用 Python >= 3.12（仅标准库，零第三方依赖）：
-  - **统一只读体检、镜像管理与恢复对账**：`python -B -m ops doctor --root vault`、`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`、`python -B -m ops verify-restore --source <冻结源> --restored <独立恢复目录>`（完整说明与原因码见 [恢复与对账手册](docs/recovery.md) 与 [工作流手册](docs/workflow.md)）。
+  - **统一运维体检、镜像、治理与初始化**：`python -B -m ops doctor --root vault`、`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`、`python -B -m ops verify-restore --source <冻结源> --restored <独立恢复目录>`、`python -B -m ops triage-preview --root vault`、`python -B -m ops conflicts --root vault`、`python -B -m ops check-skills --root .`、`python -B -m ops init --target <已存在空目录>`（详见 [恢复与对账](docs/recovery.md)、[工作流手册](docs/workflow.md)、[同步与定时参考](docs/sync-and-schedule.md) 与 [G1 串联指南](docs/g1-guide.md)）。
   - **专项工具**：先读 [离线接续](offline/README.md)、[版本管理](g1/README.md) 或 [候选整理](closeout/README.md)，按需选择。
 - **支持平台口径**：当前主验收环境为 **Windows + Python 3.12+**；代码保持跨平台标准库兼容，macOS / Linux 尚未完成实机验收。
 - **测试环境说明**：运行 `ops`、`offline`、`closeout` 测试套件需要当前工作目录允许创建和清理临时目录（`g1` 须显式指定 `--workdir`）。若在受限 Windows 沙箱中遇到临时目录 ACL 拒绝（`WinError 5`），请记录为环境权限阻断，不要降低安全检查或修改断言。
@@ -64,9 +69,9 @@
 
 | 模块 | 已包含 | 未包含 |
 |---|---|---|
-| 知识库与技能 | 虚构项目、接续/恢复/隐私演练手册与改动单模板 | 自动安装、跨端同步、后台采集 |
-| 运维体检、镜像与恢复对账（`ops`） | 核心入口、拆分项目三文件/单页项目、链接越界/中间联接/UNC/盘根相对路径前置拒绝、`current-brief` 相对来源镜像（`show`/`compare`/`sync`/`confirm`：仅新建独占发布、同内容免写、禁覆盖已有异内容或镜像、辅助拦截明显私人路径）及快照报告只读聚合体检（3 条样板同级包引用标 `unverified_package_refs` 未核验）；独立恢复目录 SHA-256 逐件字节对账；参数错误固定原因码零回显 | 备份执行、同步引擎、云端自动上传、定时注册、自动脱敏保证、业务级全库恢复证明 |
-| G1 | 批准链查漏、换版预检、显式授权换版（逐文件替换与受限回退） | 自动归档、删除、状态落盘守护 |
+| 知识库与技能 | 虚构项目、多端薄入口（`AGENTS`/`CLAUDE`/`COPY_TO_YOUR_AGENT`）、`SKILLS-INDEX.md`、恢复/交接/隐私/同步/G1 指南与改动单模板 | 自动安装、客户端自动加载证明、跨端同步、后台采集 |
+| 运维体检、镜像与治理（`ops`） | 核心入口、拆分三文件/单页、越界/联接/UNC/盘根相对拒绝、`current-brief` 镜像（独占新建/免写/防覆盖/私人路径辅助守卫）、快照报告聚合体检、恢复字节对账、G2 只读预览、冲突文件名巡检、技能校验、空目录 `init` | 备份执行、同步引擎、云端自动上传、定时注册、自动脱敏保证、业务级全库恢复证明 |
+| G1 | 批准链查漏、显式状态持久化与异常去重（`guard_state.py`）、换版预检、显式授权换版（逐文件替换与不覆盖第三方的受限回退）、端到端指南 | 自动归档、删除、通知发送、无人值守调度 |
 | 离线工具 | 摘要比对、快照报告检查 | 备份执行、恢复证明 |
 | 候选整理 | 本地显式导出解析、离线筛选、人工复核声明、库外隔离导出 | 后台采集、自动入库、客户端 Hook、内置 LLM/GUI |
 
