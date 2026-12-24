@@ -73,7 +73,7 @@ python -B -X utf8 g1/receipt_inspector.py --project-root g1/examples/receipt-pro
 python -B -X utf8 g1/rehearsal.py --root g1/examples/rehearsal-project --target "版本/说明 V1.0.md" --copy g1/examples/rehearsal-copy.md --scope-confirmed
 ```
 
-返回 `CANDIDATE` 仍只代表“可提交人工复核”，`can_move` 恒为 `false`。任何实际冷归档移出都必须另获精确批次批准并独立验证可找回路径与恢复结果，禁止永久删除。
+返回 `CANDIDATE` 仍只代表“可提交人工复核”，`can_move` 恒为 `false`。任何实际冷归档移出都必须另获精确批次批准并独立验证可找回路径与恢复结果，禁止永久删除。完整人工流程见 [cold-archive.md](cold-archive.md)。
 
 ---
 
