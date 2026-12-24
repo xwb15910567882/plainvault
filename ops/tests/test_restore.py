@@ -1,4 +1,4 @@
-"""Unit and counterexample tests for `ops verify-restore` (Codex counterexample B)."""
+"""Unit and counterexample tests for `ops verify-restore` (Codex counterexample B & V1.0-02 fixes)."""
 
 from __future__ import annotations
 
@@ -79,14 +79,12 @@ class RestoreVerifyTests(unittest.TestCase):
         self._assert_no_leak(proc.stdout + proc.stderr)
 
     def test_missing_extra_and_single_byte_diff_fail(self) -> None:
-        # Missing one file
         (self.dst / "alpha.txt").unlink()
         payload, code = run_verify_restore(str(self.src), str(self.dst))
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], FAIL)
         self.assertEqual(payload["counts"]["missing"], 1)
 
-        # Extra file
         shutil.rmtree(self.dst)
         shutil.copytree(self.src, self.dst)
         (self.dst / "extra.txt").write_bytes(b"unexpected")
@@ -95,7 +93,6 @@ class RestoreVerifyTests(unittest.TestCase):
         self.assertEqual(payload["status"], FAIL)
         self.assertEqual(payload["counts"]["extra"], 1)
 
-        # Single-byte modification
         shutil.rmtree(self.dst)
         shutil.copytree(self.src, self.dst)
         (self.dst / "sub" / "beta.bin").write_bytes(b"\x00\x01\x02\x04")
@@ -121,12 +118,10 @@ class RestoreVerifyTests(unittest.TestCase):
         self.assertEqual(payload["counts"]["unreadable"], 1)
 
     def test_same_nested_empty_and_link_directories_rejected(self) -> None:
-        # Same directory
         payload, code = run_verify_restore(str(self.src), str(self.src))
         self.assertEqual(code, 1)
         self.assertEqual(payload["reason"], "SAME_DIRECTORY")
 
-        # Nested child directory
         nested = self.src / "nested-copy"
         shutil.copytree(self.src, nested, ignore=shutil.ignore_patterns("nested-copy"))
         payload, code = run_verify_restore(str(self.src), str(nested))
@@ -136,7 +131,6 @@ class RestoreVerifyTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(payload["reason"], "NESTED_DIRECTORY")
 
-        # Empty source / restored
         empty_a = self.work / "empty-a"
         empty_b = self.work / "empty-b"
         empty_a.mkdir()
@@ -148,7 +142,6 @@ class RestoreVerifyTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(payload["reason"], "EMPTY_SAMPLE")
 
-        # Mocked symlink inside restored tree
         bad_file = self.dst / "alpha.txt"
         orig_is_symlink = Path.is_symlink
 
@@ -161,6 +154,62 @@ class RestoreVerifyTests(unittest.TestCase):
             payload, code = run_verify_restore(str(self.src), str(self.dst))
         self.assertEqual(code, 1)
         self.assertEqual(payload["reason"], "UNSAFE_LINK_DETECTED")
+
+    def test_unc_network_paths_rejected_before_io(self) -> None:
+        with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
+            payload, code = run_verify_restore(r"\\192.0.2.1\share\src", str(self.dst))
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["reason"], "UNC_PATH_REJECTED")
+            self.assertEqual(m_lstat.call_count, 0)
+
+        with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
+            payload, code = run_verify_restore(str(self.src), r"\\192.0.2.1\share\dst")
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["reason"], "UNC_PATH_REJECTED")
+            self.assertEqual(m_lstat.call_count, 0)
+
+    def test_windows_real_junction_entries_and_tree_rejected(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows junction test requires Windows")
+
+        real_parent = self.work / "real-parent"
+        sub_src = real_parent / "sub-src"
+        sub_dst = real_parent / "sub-dst"
+        shutil.copytree(self.src, sub_src)
+        shutil.copytree(self.dst, sub_dst)
+
+        junc_parent = self.work / "junc-parent"
+        junc_child = self.dst / "junc-sub"
+        created: list[Path] = []
+        try:
+            for link_path, target in ((junc_parent, real_parent), (junc_child, sub_src)):
+                mk = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+                    capture_output=True,
+                    text=True,
+                )
+                if mk.returncode != 0:
+                    self.skipTest(f"mklink /J unavailable: {mk.returncode}")
+                created.append(link_path)
+
+            # 1) Intermediate junction in --source
+            payload, code = run_verify_restore(str(junc_parent / "sub-src"), str(self.dst))
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["reason"], "UNSAFE_LINK_DETECTED")
+
+            # 2) Intermediate junction in --restored
+            payload, code = run_verify_restore(str(self.src), str(junc_parent / "sub-dst"))
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["reason"], "UNSAFE_LINK_DETECTED")
+
+            # 3) Real junction directory inside restored tree
+            payload, code = run_verify_restore(str(self.src), str(self.dst))
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["reason"], "UNSAFE_LINK_DETECTED")
+        finally:
+            for link_path in created:
+                subprocess.run(["cmd", "/c", "rmdir", str(link_path)], capture_output=True)
+                self.assertFalse(link_path.exists())
 
 
 if __name__ == "__main__":

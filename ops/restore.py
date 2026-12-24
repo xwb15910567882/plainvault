@@ -7,7 +7,7 @@ import os
 import stat
 from pathlib import Path
 
-from . import FAIL, PASS, UNKNOWN, exit_code_for, is_reparse_or_link, validate_safe_dir
+from . import FAIL, PASS, UNKNOWN, exit_code_for, is_reparse_or_link, is_unc_or_device_path, validate_safe_dir
 
 _CHUNK_SIZE = 65536
 
@@ -77,14 +77,17 @@ def run_verify_restore(source_str: str, restored_str: str) -> tuple[dict, int]:
     Only reports aggregate integer counts and status/reason codes — never file
     names, absolute paths, or file contents.
     """
+    if is_unc_or_device_path(source_str) or is_unc_or_device_path(restored_str):
+        return {"schema": 1, "status": FAIL, "reason": "UNC_PATH_REJECTED", "counts": _empty_counts()}, exit_code_for(FAIL)
+
     src, src_err = validate_safe_dir(source_str)
     if src_err is not None or src is None:
-        reason = src_err if src_err == "UNSAFE_LINK_DETECTED" else "INVALID_SOURCE"
+        reason = src_err if src_err in ("UNSAFE_LINK_DETECTED", "UNC_PATH_REJECTED") else "INVALID_SOURCE"
         return {"schema": 1, "status": FAIL, "reason": reason, "counts": _empty_counts()}, exit_code_for(FAIL)
 
     dst, dst_err = validate_safe_dir(restored_str)
     if dst_err is not None or dst is None:
-        reason = dst_err if dst_err == "UNSAFE_LINK_DETECTED" else "INVALID_RESTORED"
+        reason = dst_err if dst_err in ("UNSAFE_LINK_DETECTED", "UNC_PATH_REJECTED") else "INVALID_RESTORED"
         return {"schema": 1, "status": FAIL, "reason": reason, "counts": _empty_counts()}, exit_code_for(FAIL)
 
     if src == dst:

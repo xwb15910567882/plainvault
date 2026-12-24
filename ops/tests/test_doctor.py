@@ -1,4 +1,4 @@
-"""Unit and counterexample tests for `ops doctor` (Codex counterexample A)."""
+"""Unit and counterexample tests for `ops doctor` (Codex counterexample A & V1.0-02 fixes)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import subprocess
 import sys
 import unittest
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -68,6 +67,27 @@ def _check_by_id(payload: dict, check_id: str) -> dict:
     raise AssertionError(f"missing check id: {check_id}")
 
 
+def _assert_static_offline_imports(source: str, filename: str) -> None:
+    forbidden_imports = {"http", "urllib", "socket", "requests", "subprocess", "tkinter", "ctypes"}
+    forbidden_tokens = ("Path.home", "expanduser", "USERPROFILE", "LOCALAPPDATA", "APPDATA")
+    for token in forbidden_tokens:
+        if token in source:
+            raise AssertionError(f"{token} found in {filename}")
+    tree = ast.parse(source, filename=filename)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in forbidden_imports:
+                    raise AssertionError(f"{top} imported in {filename}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".")[0]
+            if node.module == "urllib.parse" and all(a.name == "unquote" and a.asname is None for a in node.names):
+                continue
+            if top in forbidden_imports:
+                raise AssertionError(f"{node.module} imported in {filename}")
+
+
 class DoctorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.work = _make_work_root()
@@ -98,7 +118,9 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual([c["id"] for c in payload["checks"]], sorted(c["id"] for c in payload["checks"]))
         self.assertEqual(_check_by_id(payload, "core.entries")["status"], PASS)
         self.assertEqual(_check_by_id(payload, "projects.index")["status"], PASS)
-        self.assertEqual(_check_by_id(payload, "projects.links")["status"], PASS)
+        links = _check_by_id(payload, "projects.links")
+        self.assertEqual(links["status"], PASS)
+        self.assertEqual(links["counts"]["unverified_package_refs"], 3)
         self.assertEqual(_check_by_id(payload, "projects.brief")["status"], PASS)
         self.assertEqual(_check_by_id(payload, "snapshot.report")["status"], NOT_CONFIGURED)
         self._assert_no_leak(proc.stdout + proc.stderr)
@@ -109,7 +131,6 @@ class DoctorTests(unittest.TestCase):
             json.dumps([{"source": {"path": "demo"}, "endTime": "2026-01-01T00:00:00Z", "stats": {"errorCount": 0}}]),
             encoding="utf-8",
         )
-        # Recent -> PASS (0)
         proc = _run_cli(
             "doctor", "--root", str(self.vault),
             "--snapshot-report", str(report), "--source", "demo",
@@ -118,7 +139,6 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(_check_by_id(json.loads(proc.stdout), "snapshot.report")["reason"], "RECENT_REPORT")
 
-        # Stale -> WARN (0)
         proc = _run_cli(
             "doctor", "--root", str(self.vault),
             "--snapshot-report", str(report), "--source", "demo",
@@ -129,7 +149,6 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(payload["status"], WARN)
         self.assertEqual(_check_by_id(payload, "snapshot.report")["reason"], "STALE")
 
-        # Missing source -> FAIL (1)
         proc = _run_cli(
             "doctor", "--root", str(self.vault),
             "--snapshot-report", str(report), "--source", "other",
@@ -138,7 +157,6 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(_check_by_id(json.loads(proc.stdout), "snapshot.report")["reason"], "NO_SNAPSHOT")
 
-        # Snapshot error -> FAIL (1)
         report.write_text(
             json.dumps([{"source": {"path": "demo"}, "endTime": "2026-01-01T00:00:00Z", "stats": {"errorCount": 2}}]),
             encoding="utf-8",
@@ -151,11 +169,67 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(_check_by_id(json.loads(proc.stdout), "snapshot.report")["reason"], "SNAPSHOT_ERRORS")
 
-        # Incomplete snapshot args -> exit 2
         proc = _run_cli("doctor", "--root", str(self.vault), "--snapshot-report", str(report))
         self.assertEqual(proc.returncode, 2)
         proc = _run_cli("doctor", "--root", str(self.vault), "--snapshot-days", "-1")
         self.assertEqual(proc.returncode, 2)
+
+    def test_cli_arg_errors_do_not_echo_raw_inputs(self) -> None:
+        bad_cases = (
+            ("doctor", "--root", str(self.vault), "--snapshot-days", "CANARY_BAD_INT_999"),
+            ("doctor", "--root", str(self.vault), "--unknown-opt", "CANARY_OPT_999"),
+            ("doctor", "--root", str(self.vault), "extra canary path"),
+            ("doctor", "--root", str(self.vault), "--now", "CANARY_BAD_TIME_999"),
+            ("verify-restore", "--source", str(self.vault), "--extra-flag", "CANARY_RES_999"),
+        )
+        for args in bad_cases:
+            with self.subTest(args=args):
+                proc = _run_cli(*args)
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout, "")
+                err_payload = json.loads(proc.stderr)
+                self.assertEqual(err_payload["status"], FAIL)
+                self.assertEqual(err_payload["reason"], "INVALID_ARGUMENTS")
+                combined = proc.stdout + proc.stderr
+                for marker in ("CANARY_BAD_INT_999", "CANARY_OPT_999", "extra canary path", "CANARY_BAD_TIME_999", "CANARY_RES_999", "Traceback", str(self.vault)):
+                    self.assertNotIn(marker, combined)
+
+    def test_split_project_missing_decisions_fails_even_without_link(self) -> None:
+        proj_dir = self.vault / "projects" / "nolink-split"
+        proj_dir.mkdir()
+        (proj_dir / "README.md").write_text("# Demo\n", encoding="utf-8")
+        (proj_dir / "CURRENT.md").write_text(
+            "<!-- current-brief:start -->\n- status: ok\n<!-- current-brief:end -->\n",
+            encoding="utf-8",
+        )
+        index = self.vault / "AI-INDEX.md"
+        index.write_text(
+            index.read_text(encoding="utf-8") + "\n- [nolink](projects/nolink-split/README.md)\n",
+            encoding="utf-8",
+        )
+        payload, code = run_doctor(str(self.vault))
+        self.assertEqual(code, 1)
+        idx_check = _check_by_id(payload, "projects.index")
+        self.assertEqual(idx_check["status"], FAIL)
+        self.assertEqual(idx_check["reason"], "PROJECT_ENTRY_MISSING")
+        self.assertEqual(idx_check["counts"]["missing"], 1)
+
+    def test_package_sibling_allowlist_rejects_unknown_and_encoded_refs(self) -> None:
+        index = self.vault / "AI-INDEX.md"
+        base_text = index.read_text(encoding="utf-8")
+        bad_refs = (
+            "../docs/NOT_REAL_02.md",
+            "%2e%2e/docs/workflow.md",
+            "../docs/%77orkflow.md",
+            "../skills/fake/SKILL.md",
+        )
+        for bad in bad_refs:
+            with self.subTest(bad=bad):
+                index.write_text(base_text + f"\n- [x]({bad})\n", encoding="utf-8")
+                payload, code = run_doctor(str(self.vault))
+                self.assertEqual(code, 1)
+                self.assertEqual(_check_by_id(payload, "projects.links")["status"], FAIL)
+                self.assertEqual(_check_by_id(payload, "projects.links")["reason"], "PATH_ESCAPE")
 
     def test_broken_link_not_masked_by_recent_snapshot(self) -> None:
         readme = self.vault / "projects" / "community" / "README.md"
@@ -181,7 +255,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(_check_by_id(payload, "projects.links")["reason"], "BROKEN_LINK")
         self._assert_no_leak(proc.stdout + proc.stderr)
 
-    def test_parent_traversal_link_rejected_without_leaking_sentinel(self) -> None:
+    def test_parent_traversal_link_rejected_without_leaking_canary(self) -> None:
         readme = self.vault / "projects" / "community" / "README.md"
         readme.write_text(
             readme.read_text(encoding="utf-8") + f"\n- [escape](../../../{self.canary_name})\n",
@@ -194,8 +268,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(_check_by_id(payload, "projects.links")["reason"], "PATH_ESCAPE")
         self._assert_no_leak(proc.stdout + proc.stderr)
 
-    def test_symlink_and_windows_junction_rejected(self) -> None:
-        # Mocked symlink/junction check (cross-platform)
+    def test_mocked_symlink_rejected(self) -> None:
         target_file = self.vault / "AGENTS.md"
         orig_is_symlink = Path.is_symlink
 
@@ -210,28 +283,82 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(payload["status"], FAIL)
         self.assertEqual(_check_by_id(payload, "core.entries")["reason"], "UNSAFE_LINK_DETECTED")
 
-        # Real Windows junction check when running on Windows
-        if os.name == "nt":
-            outside_dir = self.work / "outside-junc-dir"
-            outside_dir.mkdir()
-            (outside_dir / "leak.md").write_text(self.canary_text, encoding="utf-8")
-            junc_path = self.vault / "projects" / "community" / "junc-target"
-            mk = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(junc_path), str(outside_dir)],
-                capture_output=True,
-                text=True,
+    def test_windows_real_junction_root_snapshot_and_link_rejected(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows junction test requires Windows")
+
+        target_parent = self.work / "outside-target"
+        sub_vault = target_parent / "normal-vault"
+        shutil.copytree(REPO_ROOT / "vault", sub_vault)
+        report_file = target_parent / "report.json"
+        report_file.write_text(
+            json.dumps([{"source": {"path": "demo"}, "endTime": "2026-01-01T00:00:00Z", "stats": {"errorCount": 0}}]),
+            encoding="utf-8",
+        )
+        (target_parent / "leak.md").write_text(self.canary_text, encoding="utf-8")
+
+        junc_entry = self.work / "junc-entry"
+        junc_inside = self.vault / "projects" / "community" / "junc-target"
+        created: list[Path] = []
+        try:
+            for link_path, real_target in ((junc_entry, target_parent), (junc_inside, target_parent)):
+                mk = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_path), str(real_target)],
+                    capture_output=True,
+                    text=True,
+                )
+                if mk.returncode != 0:
+                    self.skipTest(f"mklink /J unavailable: {mk.returncode}")
+                created.append(link_path)
+
+            # 1) Intermediate junction in --root (<junction>/normal-vault)
+            proc = _run_cli("doctor", "--root", str(junc_entry / "normal-vault"))
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["status"], FAIL)
+            self.assertEqual(_check_by_id(payload, "core.entries")["reason"], "UNSAFE_LINK_DETECTED")
+            self._assert_no_leak(proc.stdout + proc.stderr)
+
+            # 2) Intermediate junction in --snapshot-report (<junction>/report.json)
+            proc = _run_cli(
+                "doctor", "--root", str(self.vault),
+                "--snapshot-report", str(junc_entry / "report.json"),
+                "--source", "demo", "--snapshot-days", "7", "--now", "2026-01-05T00:00:00Z",
             )
-            if mk.returncode == 0:
-                try:
-                    readme = self.vault / "projects" / "community" / "README.md"
-                    readme.write_text(readme.read_text(encoding="utf-8") + "\n- [j](junc-target/leak.md)\n", encoding="utf-8")
-                    proc = _run_cli("doctor", "--root", str(self.vault))
-                    self.assertEqual(proc.returncode, 1)
-                    payload = json.loads(proc.stdout)
-                    self.assertEqual(_check_by_id(payload, "projects.links")["reason"], "UNSAFE_LINK_DETECTED")
-                    self._assert_no_leak(proc.stdout + proc.stderr)
-                finally:
-                    subprocess.run(["cmd", "/c", "rmdir", str(junc_path)], capture_output=True)
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["status"], FAIL)
+            self.assertEqual(_check_by_id(payload, "snapshot.report")["reason"], "UNSAFE_LINK_DETECTED")
+            self._assert_no_leak(proc.stdout + proc.stderr)
+
+            # 3) Vault Markdown link pointing through a real junction
+            readme = self.vault / "projects" / "community" / "README.md"
+            readme.write_text(readme.read_text(encoding="utf-8") + "\n- [j](junc-target/leak.md)\n", encoding="utf-8")
+            proc = _run_cli("doctor", "--root", str(self.vault))
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(_check_by_id(payload, "projects.links")["reason"], "UNSAFE_LINK_DETECTED")
+            self._assert_no_leak(proc.stdout + proc.stderr)
+        finally:
+            for link_path in created:
+                subprocess.run(["cmd", "/c", "rmdir", str(link_path)], capture_output=True)
+                self.assertFalse(link_path.exists())
+
+    def test_unc_paths_rejected_before_filesystem_access(self) -> None:
+        with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
+            with mock.patch.object(Path, "exists", side_effect=AssertionError("exists must not be called for UNC")):
+                payload, code = run_doctor(r"\\192.0.2.1\share\vault")
+                self.assertEqual(code, 1)
+                self.assertEqual(_check_by_id(payload, "core.entries")["reason"], "UNC_PATH_REJECTED")
+                self.assertEqual(m_lstat.call_count, 0)
+
+        with mock.patch("ops.validate_safe_dir", return_value=(self.vault.resolve(), None)):
+            with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC report")) as m_lstat:
+                from ops.doctor import _check_snapshot
+                check = _check_snapshot(r"\\192.0.2.1\share\report.json", "demo", 7, None)
+                self.assertEqual(check["status"], FAIL)
+                self.assertEqual(check["reason"], "UNC_PATH_REJECTED")
+                self.assertEqual(m_lstat.call_count, 0)
 
     def test_unreadable_entry_returns_unknown_and_nonzero(self) -> None:
         policy_path = self.vault / "AI-POLICY.md"
@@ -277,25 +404,14 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(aggregate_status([{"status": NOT_CONFIGURED}]), UNKNOWN)
 
     def test_static_no_network_or_home_probes(self) -> None:
-        forbidden_imports = {"http", "urllib", "socket", "requests", "subprocess", "tkinter", "ctypes"}
-        forbidden_tokens = ("Path.home", "expanduser", "USERPROFILE", "LOCALAPPDATA", "APPDATA")
         for py in OPS_DIR.glob("*.py"):
-            source = py.read_text(encoding="utf-8")
-            for token in forbidden_tokens:
-                self.assertNotIn(token, source, f"{token} found in {py.name}")
-            tree = ast.parse(source, filename=py.name)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        top = alias.name.split(".")[0]
-                        if py.name == "__init__.py" and top == "urllib":
-                            continue
-                        self.assertNotIn(top, forbidden_imports, f"{top} imported in {py.name}")
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    top = node.module.split(".")[0]
-                    if top == "urllib" and node.module == "urllib.parse":
-                        continue
-                    self.assertNotIn(top, forbidden_imports, f"{top} imported in {py.name}")
+            _assert_static_offline_imports(py.read_text(encoding="utf-8"), py.name)
+
+        # Negative counterexamples ensure urllib exemption stays minimal.
+        with self.assertRaises(AssertionError):
+            _assert_static_offline_imports("import urllib.request\n", "fake.py")
+        with self.assertRaises(AssertionError):
+            _assert_static_offline_imports("from urllib.request import urlopen\n", "fake.py")
 
 
 if __name__ == "__main__":

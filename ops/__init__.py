@@ -48,6 +48,13 @@ def has_control_chars(value: str) -> bool:
     return bool(_CONTROL_CHAR_RE.search(value))
 
 
+def is_unc_or_device_path(path_str: str) -> bool:
+    """Lexically detect Windows UNC, network share, or device paths before any IO."""
+    if not isinstance(path_str, str):
+        return False
+    return path_str.startswith("\\\\") or path_str.startswith("//")
+
+
 def is_reparse_or_link(path: Path) -> bool:
     """Return True if path is a symlink, Windows junction, or reparse point."""
     try:
@@ -73,6 +80,103 @@ def is_reparse_or_link(path: Path) -> bool:
     return False
 
 
+def _check_single_component(path: Path) -> tuple[os.stat_result | None, str | None]:
+    """Inspect a single path component with lstat without following links."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, "PATH_NOT_FOUND"
+    except OSError:
+        return None, "PATH_UNREADABLE"
+    if stat.S_ISLNK(st.st_mode):
+        return None, "UNSAFE_LINK_DETECTED"
+    if _REPARSE_ATTR and (getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR):
+        return None, "UNSAFE_LINK_DETECTED"
+    if is_reparse_or_link(path):
+        return None, "UNSAFE_LINK_DETECTED"
+    return st, None
+
+
+def _split_raw_components(path_str: str) -> tuple[Path | None, list[str]]:
+    """Split a raw path string into an optional anchor and raw path segments."""
+    raw_path = Path(path_str)
+    if raw_path.is_absolute():
+        anchor = Path(raw_path.anchor)
+        parts = list(raw_path.parts[1:])
+        return anchor, parts
+    return None, [p for p in re.split(r"[\\/]+", path_str) if p]
+
+
+def validate_explicit_path(path_str: str, *, expect_dir: bool) -> tuple[Path | None, str | None]:
+    """Validate an explicit path component-by-component BEFORE calling resolve().
+
+    Lexically rejects UNC/network/device paths before any filesystem access.
+    Rejects symlinks, Windows junctions, and reparse points anywhere along
+    the raw path, including intermediate parent directories.
+    """
+    if not isinstance(path_str, str) or not path_str.strip() or has_control_chars(path_str):
+        return None, "INVALID_DIRECTORY" if expect_dir else "INVALID_FILE"
+    if is_unc_or_device_path(path_str):
+        return None, "UNC_PATH_REJECTED"
+
+    anchor, raw_parts = _split_raw_components(path_str)
+    if anchor is not None:
+        cursor = anchor
+        st, err = _check_single_component(cursor)
+        if err is not None:
+            return None, err
+    else:
+        try:
+            cwd = Path(os.getcwd())
+        except OSError:
+            return None, "PATH_UNREADABLE"
+        if is_unc_or_device_path(str(cwd)):
+            return None, "UNC_PATH_REJECTED"
+        cwd_anchor = Path(cwd.anchor)
+        cursor = cwd_anchor
+        st, err = _check_single_component(cursor)
+        if err is not None:
+            return None, err
+        for seg in cwd.parts[1:]:
+            cursor = cursor / seg
+            st, err = _check_single_component(cursor)
+            if err is not None:
+                return None, err
+
+    for seg in raw_parts:
+        if seg == ".":
+            continue
+        if seg == "..":
+            # Verify current cursor is not a link before stepping up.
+            st, err = _check_single_component(cursor)
+            if err is not None:
+                return None, err
+            cursor = cursor.parent
+            st, err = _check_single_component(cursor)
+            if err is not None:
+                return None, err
+            continue
+        cursor = cursor / seg
+        st, err = _check_single_component(cursor)
+        if err is not None:
+            return None, err
+
+    if st is None:
+        return None, "PATH_NOT_FOUND"
+    if expect_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            return None, "NOT_A_DIRECTORY"
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            return None, "UNSAFE_FILE_TYPE"
+
+    try:
+        resolved = cursor.resolve(strict=True)
+    except OSError:
+        return None, "PATH_UNREADABLE"
+    return resolved, None
+
+
 def check_no_links_up_to(root_resolved: Path, target_candidate: Path) -> str | None:
     """Verify every path component strictly beneath root_resolved is not a link."""
     try:
@@ -88,23 +192,13 @@ def check_no_links_up_to(root_resolved: Path, target_candidate: Path) -> str | N
 
 
 def validate_safe_dir(path_str: str) -> tuple[Path | None, str | None]:
-    """Validate an explicit directory path (non-empty, no control chars, no link)."""
-    if not isinstance(path_str, str) or not path_str.strip() or has_control_chars(path_str):
-        return None, "INVALID_DIRECTORY"
-    candidate = Path(path_str)
-    if not candidate.exists() and not is_reparse_or_link(candidate):
-        return None, "DIRECTORY_NOT_FOUND"
-    if is_reparse_or_link(candidate):
-        return None, "UNSAFE_LINK_DETECTED"
-    try:
-        if not candidate.is_dir():
-            return None, "NOT_A_DIRECTORY"
-        resolved = candidate.resolve(strict=True)
-    except OSError:
-        return None, "DIRECTORY_UNREADABLE"
-    if is_reparse_or_link(resolved):
-        return None, "UNSAFE_LINK_DETECTED"
-    return resolved, None
+    """Validate an explicit directory path component-by-component."""
+    return validate_explicit_path(path_str, expect_dir=True)
+
+
+def validate_safe_file(path_str: str) -> tuple[Path | None, str | None]:
+    """Validate an explicit regular file path component-by-component."""
+    return validate_explicit_path(path_str, expect_dir=False)
 
 
 def strip_link_target(raw_target: str) -> str:
@@ -112,7 +206,6 @@ def strip_link_target(raw_target: str) -> str:
     target = raw_target.strip()
     if target.startswith("<") and target.endswith(">"):
         target = target[1:-1].strip()
-    # Drop optional Markdown title separated by whitespace
     parts = target.split(maxsplit=1)
     if len(parts) == 2 and (parts[1].startswith('"') or parts[1].startswith("'") or parts[1].startswith("(")):
         target = parts[0]
@@ -144,9 +237,7 @@ def resolve_under_root(
     decoded = unquote(cleaned)
     if has_control_chars(decoded) or "\\" in decoded or ":" in decoded or decoded.startswith("/"):
         return None, "PATH_ESCAPE"
-    parts = decoded.split("/")
-    if any(p == "" for p in parts if p != ""):
-        parts = [p for p in parts if p != ""]
+    parts = [p for p in decoded.split("/") if p]
     base_dir = (root_resolved / base_file_rel).parent
     normalized = Path(os.path.normpath(str(base_dir.joinpath(*parts))))
     try:

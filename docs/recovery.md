@@ -41,10 +41,14 @@ python -B -m ops doctor --root vault --snapshot-report offline/report.json --sou
 ```
 
 退出码与状态说明：
+- **体检范围说明**：
+  - 入口路径（`--root`、`--snapshot-report`、`--source`、`--restored`）在首次文件系统访问前会纯词法拒绝 Windows UNC 网络共享路径（`UNC_PATH_REJECTED`），并逐段检查原始路径上的每一级目录（包含中间父目录）是否含符号链接、Windows 联接点或重解析点（`UNSAFE_LINK_DETECTED`）。
+  - 拆分项目强制检查 `README.md`、`CURRENT.md`、`DECISIONS.md` 三文件；单页项目检查登记单文件。
+  - 公开样板 `AI-INDEX.md` 中确需的 3 条同级包引用（`../docs/workflow.md`、`../skills/knowledge-system-workflow/SKILL.md`、`../skills/project-governance-workflow/SKILL.md`）按精确未经解码的白名单豁免，并在输出 `projects.links.counts.unverified_package_refs` 中明示未核验；其他任何 `../` 或编码路径均报 `PATH_ESCAPE`。
 - 聚合优先级：`FAIL > UNKNOWN > WARN > PASS`；未配置的可选项标 `NOT_CONFIGURED`，不参与聚合（若有效检查项为空则返回 `UNKNOWN`）。
 - 退出码 `0`：`PASS` 或 `WARN`（例如 `LONG_CURRENT` / `STALE` 提醒）。
-- 退出码 `1`：`FAIL` 或 `UNKNOWN`（例如断链、越界路径、链接/联接点、快照报错、不可读文件）。
-- 退出码 `2`：参数错误（例如只传 `--snapshot-report` 未传 `--source`）。
+- 退出码 `1`：`FAIL` 或 `UNKNOWN`（例如断链、越界路径、链接/联接点、UNC 路径、快照报错、不可读文件）。
+- 退出码 `2`：参数错误（例如只传 `--snapshot-report` 未传 `--source`、无效整数或未知参数）；错误输出仅返回固定 JSON 原因码，不回显原始参数值、路径或堆栈。
 - 输出 JSON 仅含稳定检查编号、状态、原因码与整数计数，不输出文件正文、真实文件名或绝对路径。
 
 ### 3.2 抽样恢复并逐文件 SHA-256 对账

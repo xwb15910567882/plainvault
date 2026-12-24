@@ -20,6 +20,14 @@ def _emit_arg_error(reason: str) -> int:
     return 2
 
 
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that never echoes raw input values, paths, or tracebacks."""
+
+    def error(self, message: str) -> None:  # noqa: ARG002
+        _emit_arg_error("INVALID_ARGUMENTS")
+        raise SystemExit(2)
+
+
 def _parse_aware_iso(value: str) -> datetime:
     try:
         dt = datetime.fromisoformat(value)
@@ -31,8 +39,8 @@ def _parse_aware_iso(value: str) -> datetime:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -B -m ops", description="Read-only KB operations checks")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = _SafeArgumentParser(prog="python -B -m ops", description="Read-only KB operations checks")
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=_SafeArgumentParser)
 
     doc = sub.add_parser("doctor", help="Run read-only vault health checks")
     doc.add_argument("--root", required=True, help="Explicit vault root directory")
