@@ -12,6 +12,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from urllib.parse import unquote
 
 from . import (
     FAIL,
@@ -44,11 +45,39 @@ _L3_PATTERNS = (
 
 _SKILL_HEAD_RE = re.compile(r"^##\s+(.+?)\s*$")
 _SKILL_KV_RE = re.compile(r"^-\s+([a-z_]+)\s*:\s*(.*?)\s*$")
+_SKILL_PATH_RE = re.compile(r"^skills/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/SKILL\.md$")
 _REQUIRED_SKILL_KEYS = ("name", "version", "license", "path", "checksum")
 
-# Explicit allowlist for `ops init --target DIR`.
-_INIT_ROOT_FILES = ("SKILLS-INDEX.md",)
-_INIT_DIRS = ("vault", "skills")
+# Explicit frozen per-file starter allowlist for `ops init --target DIR`.
+_INIT_MANIFEST: tuple[str, ...] = (
+    "SKILLS-INDEX.md",
+    "skills/knowledge-system-workflow/SKILL.md",
+    "skills/project-governance-workflow/SKILL.md",
+    "vault/AGENTS.md",
+    "vault/AI-INDEX.md",
+    "vault/AI-POLICY.md",
+    "vault/CLAUDE.md",
+    "vault/COPY_TO_YOUR_AGENT.md",
+    "vault/inbox/README.md",
+    "vault/inbox/quick-notes.md",
+    "vault/inbox/triage-demo.md",
+    "vault/personal/USER.md",
+    "vault/projects/community/CURRENT.md",
+    "vault/projects/community/DECISIONS.md",
+    "vault/projects/community/README.md",
+    "vault/projects/community/docs/registration-v0.1.md",
+    "vault/projects/community/docs/registration-v0.2.md",
+    "vault/projects/community/drafts/deadline-check-draft.md",
+    "vault/projects/reading-plan.md",
+    "vault/templates/decision.md",
+    "vault/templates/learning-note.md",
+    "vault/templates/personal-change.md",
+    "vault/templates/project-current.md",
+    "vault/templates/project-readme.md",
+    "vault/templates/project-single.md",
+    "vault/templates/reference-excerpt.md",
+    "vault/templates/weekly-review.md",
+)
 
 
 def _lexical_path_error(path_str: str) -> str | None:
@@ -170,7 +199,7 @@ def run_triage_preview(
     except OSError:
         return {"schema": 1, "status": UNKNOWN, "reason": "UNREADABLE_DIR", "can_move": False}, exit_code_for(UNKNOWN)
 
-    target_names: set[str] | None = None
+    target_names_folded: set[str] | None = None
     if target_path_rel is not None:
         target_abs = root / target_path_rel
         t_link_err = check_no_links_up_to(root, target_abs)
@@ -179,17 +208,17 @@ def run_triage_preview(
         try:
             if not target_abs.exists() or not target_abs.is_dir():
                 return _fail("TARGET_DIR_MISSING", can_move=False)
-            target_names = set()
+            target_names_folded = set()
             with os.scandir(target_abs) as entries:
                 for entry in entries:
                     if is_reparse_or_link(Path(entry.path)):
                         return _fail("UNSAFE_LINK_DETECTED", can_move=False)
-                    target_names.add(entry.name)
+                    target_names_folded.add(entry.name.casefold())
         except OSError:
             return {"schema": 1, "status": UNKNOWN, "reason": "UNREADABLE_DIR", "can_move": False}, exit_code_for(UNKNOWN)
 
     # Read declared reference scope files (never recurse unknown directories or personal/).
-    ref_texts: list[str] = []
+    ref_search_forms: list[tuple[str, str, str]] = []
     if scope_rels:
         for sr in scope_rels:
             ref_abs = root / sr
@@ -202,9 +231,13 @@ def run_triage_preview(
             if ref_err is not None or raw_ref is None:
                 return {"schema": 1, "status": UNKNOWN, "reason": "REF_SCOPE_UNREADABLE", "can_move": False}, exit_code_for(UNKNOWN)
             try:
-                ref_texts.append(raw_ref.decode("utf-8-sig"))
+                rt = raw_ref.decode("utf-8-sig")
             except UnicodeDecodeError:
                 return {"schema": 1, "status": UNKNOWN, "reason": "REF_SCOPE_UNREADABLE", "can_move": False}, exit_code_for(UNKNOWN)
+            rt_fold = rt.casefold()
+            rt_unq_fold = unquote(rt).casefold()
+            rt_slash_fold = rt_unq_fold.replace("\\", "/")
+            ref_search_forms.append((rt_fold, rt_unq_fold, rt_slash_fold))
 
     inbox_entries: list[tuple[str, Path]] = []
     try:
@@ -249,11 +282,12 @@ def run_triage_preview(
             hold_count += 1
             items.append({"id": item_id, "decision": "HOLD", "reason": "SENSITIVE_CONTENT", "can_move": False})
             continue
-        if target_names is None:
+        if target_names_folded is None:
             hold_count += 1
             items.append({"id": item_id, "decision": "HOLD", "reason": "DESTINATION_UNKNOWN", "can_move": False})
             continue
-        if fname in target_names:
+        fname_fold = fname.casefold()
+        if fname_fold in target_names_folded:
             hold_count += 1
             items.append({"id": item_id, "decision": "HOLD", "reason": "NAME_CONFLICT", "can_move": False})
             continue
@@ -262,7 +296,33 @@ def run_triage_preview(
             items.append({"id": item_id, "decision": "HOLD", "reason": "REF_SCOPE_INCOMPLETE", "can_move": False})
             continue
         rel_item_posix = (inbox_path_rel / fname).as_posix()
-        if any((fname in rt or rel_item_posix in rt) for rt in ref_texts):
+        rel_fold = rel_item_posix.casefold()
+        referenced = False
+        wiki_tokens: tuple[str, ...] = ()
+        if fname_fold.endswith(".md"):
+            stem = fname_fold[:-3]
+            rel_stem = rel_fold[:-3]
+            wiki_tokens = (
+                f"[[{stem}]]",
+                f"[[{stem}|",
+                f"[[{stem}#",
+                f"[[{rel_stem}]]",
+                f"[[{rel_stem}|",
+                f"[[{rel_stem}#",
+            )
+        for rt_fold, rt_unq_fold, rt_slash_fold in ref_search_forms:
+            if (
+                fname_fold in rt_fold
+                or rel_fold in rt_fold
+                or fname_fold in rt_unq_fold
+                or rel_fold in rt_unq_fold
+                or fname_fold in rt_slash_fold
+                or rel_fold in rt_slash_fold
+                or any(tok in rt_slash_fold for tok in wiki_tokens)
+            ):
+                referenced = True
+                break
+        if referenced:
             hold_count += 1
             items.append({"id": item_id, "decision": "HOLD", "reason": "REFERENCED_IN_SCOPE", "can_move": False})
             continue
@@ -425,15 +485,37 @@ def run_check_skills(root_str: str) -> tuple[dict, int]:
     incomplete = 0
     unsafe = 0
     unreadable = 0
+    invalid_path = 0
+    name_mismatch = 0
+    duplicate = 0
+    seen_names: set[str] = set()
+    seen_paths: set[str] = set()
 
     for entry in entries:
         if any(not entry.get(k, "").strip() for k in _REQUIRED_SKILL_KEYS) or not _SHA64_RE.fullmatch(entry["checksum"]):
             incomplete += 1
             continue
-        rel_path, rel_err = _validate_rel_inside_vault(entry["path"], allow_personal=False)
+        rel_str = entry["path"]
+        rel_path, rel_err = _validate_rel_inside_vault(rel_str, allow_personal=False)
         if rel_err is not None or rel_path is None:
             unsafe += 1
             continue
+        m_skill = _SKILL_PATH_RE.fullmatch(rel_str)
+        if m_skill is None:
+            invalid_path += 1
+            continue
+        skill_dir = m_skill.group(1)
+        if entry["name"] != skill_dir or entry.get("_section") != skill_dir:
+            name_mismatch += 1
+            continue
+        name_key = entry["name"].casefold()
+        path_key = rel_str.casefold()
+        if name_key in seen_names or path_key in seen_paths:
+            duplicate += 1
+            continue
+        seen_names.add(name_key)
+        seen_paths.add(path_key)
+
         skill_abs = root / rel_path
         s_link_err = check_no_links_up_to(root, skill_abs)
         if s_link_err is not None:
@@ -462,10 +544,19 @@ def run_check_skills(root_str: str) -> tuple[dict, int]:
         "incomplete": incomplete,
         "unsafe": unsafe,
         "unreadable": unreadable,
+        "invalid_path": invalid_path,
+        "name_mismatch": name_mismatch,
+        "duplicate": duplicate,
     }
     placement_verified = (verified == len(entries) and len(entries) > 0)
     if unsafe:
         status, reason = FAIL, "UNSAFE_LINK_DETECTED"
+    elif duplicate:
+        status, reason = FAIL, "SKILL_DUPLICATE_ENTRY"
+    elif invalid_path:
+        status, reason = FAIL, "SKILL_PATH_INVALID"
+    elif name_mismatch:
+        status, reason = FAIL, "SKILL_NAME_MISMATCH"
     elif incomplete:
         status, reason = FAIL, "SKILL_METADATA_INCOMPLETE"
     elif missing:
@@ -488,67 +579,59 @@ def run_check_skills(root_str: str) -> tuple[dict, int]:
     }, exit_code_for(status)
 
 
-def _collect_init_files(package_root: Path) -> tuple[list[tuple[Path, Path]], str | None]:
-    pairs: list[tuple[Path, Path]] = []
-    for fname in _INIT_ROOT_FILES:
-        src = package_root / fname
-        if is_reparse_or_link(src) or not src.is_file():
+def _load_init_manifest(package_root: Path) -> tuple[list[tuple[Path, bytes, str]], str | None]:
+    loaded: list[tuple[Path, bytes, str]] = []
+    for rel_str in _INIT_MANIFEST:
+        rel_path = Path(*rel_str.split("/"))
+        src = package_root / rel_path
+        link_err = check_no_links_up_to(package_root, src)
+        if link_err is not None:
+            return [], link_err
+        data, err = _read_regular_bytes(src)
+        if err == "FILE_MISSING":
             return [], "SOURCE_TEMPLATE_MISSING"
-        pairs.append((src, Path(fname)))
-    for dname in _INIT_DIRS:
-        base = package_root / dname
-        if is_reparse_or_link(base) or not base.is_dir():
-            return [], "SOURCE_TEMPLATE_MISSING"
-        stack = [base]
-        while stack:
-            cur = stack.pop()
-            if is_reparse_or_link(cur):
-                return [], "UNSAFE_LINK_DETECTED"
-            with os.scandir(cur) as entries:
-                for entry in entries:
-                    ep = Path(entry.path)
-                    if is_reparse_or_link(ep):
-                        return [], "UNSAFE_LINK_DETECTED"
-                    st = os.lstat(ep)
-                    if stat.S_ISDIR(st.st_mode):
-                        stack.append(ep)
-                    elif stat.S_ISREG(st.st_mode):
-                        pairs.append((ep, ep.relative_to(package_root)))
-    pairs.sort(key=lambda item: item[1].as_posix())
-    return pairs, None
+        if err in ("UNSAFE_LINK_DETECTED", "UNSAFE_FILE_TYPE"):
+            return [], err
+        if err is not None or data is None:
+            return [], "SOURCE_TEMPLATE_UNREADABLE"
+        loaded.append((rel_path, data, _sha256_bytes(data)))
+    return loaded, None
 
 
 def run_init(target_str: str, *, package_root: Path | None = None) -> tuple[dict, int]:
-    """Initialize a fresh empty directory with the explicit starter allowlist."""
+    """Initialize a fresh empty directory with the explicit per-file starter manifest."""
     lex_err = _preflight_paths([target_str])
     if lex_err is not None:
-        return _fail(lex_err, counts={"files_created": 0, "verified": 0})
+        return _fail(lex_err, counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
 
     target, target_err = validate_safe_dir(target_str)
     if target_err is not None or target is None:
-        return _fail(target_err or "INVALID_DIRECTORY", counts={"files_created": 0, "verified": 0})
+        return _fail(target_err or "INVALID_DIRECTORY", counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
 
-    pkg_root = (package_root if package_root is not None else Path(__file__).resolve().parents[1]).resolve(strict=True)
+    try:
+        pkg_root = (package_root if package_root is not None else Path(__file__).resolve().parents[1]).resolve(strict=True)
+    except OSError:
+        return _fail("SOURCE_TEMPLATE_UNREADABLE", counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
+
     if target == pkg_root or target.is_relative_to(pkg_root) or pkg_root.is_relative_to(target):
-        return _fail("UNSAFE_TARGET_DIR", counts={"files_created": 0, "verified": 0})
+        return _fail("UNSAFE_TARGET_DIR", counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
 
     try:
         with os.scandir(target) as entries:
             if any(True for _ in entries):
-                return _fail("TARGET_NOT_EMPTY", counts={"files_created": 0, "verified": 0})
+                return _fail("TARGET_NOT_EMPTY", counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
     except OSError:
-        return {"schema": 1, "status": UNKNOWN, "reason": "UNREADABLE_DIR", "counts": {"files_created": 0, "verified": 0}}, exit_code_for(UNKNOWN)
+        return {"schema": 1, "status": UNKNOWN, "reason": "UNREADABLE_DIR", "counts": {"files_created": 0, "verified": 0}, "partial_state": "CLEAN"}, exit_code_for(UNKNOWN)
 
-    pairs, collect_err = _collect_init_files(pkg_root)
+    manifest_items, collect_err = _load_init_manifest(pkg_root)
     if collect_err is not None:
-        return _fail(collect_err, counts={"files_created": 0, "verified": 0})
+        return _fail(collect_err, counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
 
     created = 0
     verified = 0
+    partial_note = "Partial files created before failure are left untouched for manual inspection; no automatic overwrite or rollback."
     try:
-        for src_path, rel_path in pairs:
-            data = src_path.read_bytes()
-            expected = _sha256_bytes(data)
+        for rel_path, data, expected in manifest_items:
             dst_path = target / rel_path
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             with dst_path.open("xb") as handle:
@@ -556,17 +639,34 @@ def run_init(target_str: str, *, package_root: Path | None = None) -> tuple[dict
                 handle.flush()
                 os.fsync(handle.fileno())
             created += 1
-            if _sha256_bytes(dst_path.read_bytes()) != expected:
-                return _fail("READBACK_MISMATCH", counts={"files_created": created, "verified": verified})
+            rb, rb_err = _read_regular_bytes(dst_path)
+            if rb_err is not None or rb is None or _sha256_bytes(rb) != expected:
+                return _fail(
+                    "READBACK_MISMATCH",
+                    counts={"files_created": created, "verified": verified},
+                    partial_state="MANUAL_CLEANUP_REQUIRED",
+                    note=partial_note,
+                )
             verified += 1
     except FileExistsError:
-        return _fail("TARGET_NOT_EMPTY", counts={"files_created": created, "verified": verified})
+        return _fail(
+            "TARGET_NOT_EMPTY",
+            counts={"files_created": created, "verified": verified},
+            partial_state=("MANUAL_CLEANUP_REQUIRED" if created else "CLEAN"),
+            note=(partial_note if created else "No files were created."),
+        )
     except OSError:
-        return _fail("INIT_WRITE_FAILED", counts={"files_created": created, "verified": verified})
+        return _fail(
+            "INIT_WRITE_FAILED",
+            counts={"files_created": created, "verified": verified},
+            partial_state=("MANUAL_CLEANUP_REQUIRED" if created else "CLEAN"),
+            note=(partial_note if created else "No files were created."),
+        )
 
     return {
         "schema": 1,
         "status": PASS,
         "reason": "INITIALIZED",
         "counts": {"files_created": created, "verified": verified},
+        "partial_state": "NONE",
     }, exit_code_for(PASS)

@@ -5,7 +5,8 @@
 - 仅调用同目录只读核心 `gap_check.inspect`；不修改知识库，不自动归档或删除。
 - 所有路径与日期均由调用参数显式给出；不读环境变量、宿主名、用户主目录或系统时钟。
 - 状态文件必须位于 `--root` 之外；`--init` 仅允许新建，已有状态禁止重置覆盖。
-- 损坏状态、布局不符、写入失败均返回 STOP（退出 2）并保留原状态文件不变。
+- 损坏状态、布局不符、发布前写入失败均返回 STOP（退出 2）并保留原状态文件不变；已落盘但发布后回读未核实返回 `PUBLISHED_READBACK_UNVERIFIED`（退出 2，保留现场并人工核对，不自动重建）。
+- 普通检查不自动将新发现项目加入可信基线；仅首次显式 `--init` 或显式 `--enroll <项目名>` 可纳入对应单个项目。
 - `new_alert` 仅表示出现未曾记录的新问题，不代表通知已送达。
 """
 
@@ -195,22 +196,70 @@ def _load_state(path: Path, expected_layout: str) -> dict:
         raise ValueError("STATE_FILE_INVALID")
     raw = path.read_text(encoding="utf-8")
     data = json.loads(raw)
-    if (
-        not isinstance(data, dict)
-        or data.get("schema") != 2
-        or not isinstance(data.get("trusted"), dict)
-        or not isinstance(data.get("known"), list)
-        or not isinstance(data.get("alerts"), list)
-    ):
+    if not isinstance(data, dict):
         raise ValueError("STATE_SCHEMA_INVALID")
-    actual_layout = data.get("layout", "classic")
+    if not (set(data.keys()) <= {"schema", "trusted", "known", "alerts", "layout"}):
+        raise ValueError("STATE_SCHEMA_INVALID")
+    schema_val = data.get("schema")
+    if isinstance(schema_val, bool) or schema_val != 2:
+        raise ValueError("STATE_SCHEMA_INVALID")
+    if "layout" in data:
+        raw_layout = data["layout"]
+        if not isinstance(raw_layout, str) or raw_layout not in ("classic", "community"):
+            raise ValueError("STATE_SCHEMA_INVALID")
+        actual_layout = raw_layout
+    else:
+        actual_layout = "classic"
     if actual_layout != expected_layout:
         raise ValueError("STATE_LAYOUT_MISMATCH")
+
+    known = data.get("known")
+    if not isinstance(known, list) or not all(isinstance(x, str) and bool(x.strip()) for x in known):
+        raise ValueError("STATE_SCHEMA_INVALID")
+
+    alerts = data.get("alerts")
+    if not isinstance(alerts, list) or not all(isinstance(x, str) for x in alerts):
+        raise ValueError("STATE_SCHEMA_INVALID")
+
+    trusted = data.get("trusted")
+    if not isinstance(trusted, dict):
+        raise ValueError("STATE_SCHEMA_INVALID")
+    for proj_name, entry in trusted.items():
+        if not isinstance(proj_name, str) or not proj_name.strip():
+            raise ValueError("STATE_SCHEMA_INVALID")
+        if not isinstance(entry, dict) or set(entry.keys()) != {"versions", "record"}:
+            raise ValueError("STATE_SCHEMA_INVALID")
+        rec = entry["record"]
+        if rec is not None and (not isinstance(rec, str) or not rec.strip()):
+            raise ValueError("STATE_SCHEMA_INVALID")
+        versions = entry["versions"]
+        if not isinstance(versions, dict) or not versions:
+            raise ValueError("STATE_SCHEMA_INVALID")
+        for fam_key, fam_val in versions.items():
+            if not isinstance(fam_key, str) or not fam_key.strip():
+                raise ValueError("STATE_SCHEMA_INVALID")
+            if not isinstance(fam_val, dict) or set(fam_val.keys()) != {"file", "version"}:
+                raise ValueError("STATE_SCHEMA_INVALID")
+            fpath = fam_val["file"]
+            fver = fam_val["version"]
+            if not isinstance(fpath, str) or not fpath.strip():
+                raise ValueError("STATE_SCHEMA_INVALID")
+            if not isinstance(fver, str) or not gap_check.V.fullmatch(fver):
+                raise ValueError("STATE_SCHEMA_INVALID")
     return data
+
+
+def _registered_project_names(root: Path, layout: str) -> list[str]:
+    folder = {"classic": "10-项目", "community": "projects"}[layout]
+    index = gap_check.read(root / "AI-INDEX.md")
+    project_re = re.compile(gap_check.PROJECT.format(folder=re.escape(folder)))
+    return list(dict.fromkeys(x.replace("%20", " ") for x in project_re.findall(index)))
 
 
 def _write_temp_state(directory: Path, payload: dict) -> Path:
     data = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(data) > _MAX_STATE_BYTES:
+        raise ValueError("STATE_TOO_LARGE")
     tmp = directory / (".tmp-g1-state-" + uuid.uuid4().hex + ".part")
     try:
         with tmp.open("xb") as handle:
@@ -274,45 +323,115 @@ def run_guard_state(
         return {"status": "STOP", "reason": s_err or "INVALID_STATE_PATH", "read_only_vault": True, "state_written": False}, 2
 
     prev: dict | None = None
+    orig_known: set[str] = set()
+    orig_trusted: set[str] = set()
+    orig_alerts: set[str] = set()
     if init:
         if state_path.exists():
-            return {"status": "STOP", "reason": "STATE_ALREADY_EXISTS", "read_only_vault": True, "state_written": False}, 2
+            return {"status": "STOP", "reason": "STATE_ALREADY_EXISTS", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
     else:
         if not state_path.exists():
-            return {"status": "STOP", "reason": "STATE_MISSING", "read_only_vault": True, "state_written": False}, 2
+            return {"status": "STOP", "reason": "STATE_MISSING", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
         try:
             prev = _load_state(state_path, layout)
         except (OSError, ValueError, UnicodeDecodeError):
-            return {"status": "STOP", "reason": "STATE_INVALID", "read_only_vault": True, "state_written": False}, 2
+            return {"status": "STOP", "reason": "STATE_INVALID", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
+        orig_known = set(prev["known"])
+        orig_trusted = set(prev["trusted"])
+        orig_alerts = set(prev["alerts"])
 
-    try:
-        report = gap_check.inspect(root, prev, init=init, enroll=enroll, today=today, layout=layout)
-    except (KeyError, ValueError, OSError, UnicodeError) as exc:
-        return {"status": "STOP", "reason": str(exc), "read_only_vault": True, "state_written": False}, 2
+    if init:
+        try:
+            report = gap_check.inspect(root, None, init=True, enroll=None, today=today, layout=layout)
+        except (KeyError, ValueError, OSError, UnicodeError) as exc:
+            return {"status": "STOP", "reason": str(exc), "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
+    else:
+        assert prev is not None
+        effective_prev = json.loads(json.dumps(prev))
+        try:
+            reg_names = _registered_project_names(root, layout)
+        except (ValueError, OSError, UnicodeError):
+            reg_names = []
+        # Prevent gap_check.inspect from auto-enrolling any project other than the explicit --enroll target.
+        effective_prev["known"] = sorted(orig_known | {n for n in reg_names if n != enroll})
+        try:
+            report = gap_check.inspect(root, effective_prev, init=False, enroll=enroll, today=today, layout=layout)
+        except (KeyError, ValueError, OSError, UnicodeError) as exc:
+            return {"status": "STOP", "reason": str(exc), "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
+
+        allowed_trusted = orig_trusted | ({enroll} if enroll else set())
+        if not (set(report["next_state"]["trusted"].keys()) <= allowed_trusted):
+            return {"status": "STOP", "reason": "TRUST_SCOPE_VIOLATION", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
+
+        for issue in report["issues"]:
+            if issue.get("kind") == "NEW_SCOPE":
+                proj = issue.get("project")
+                if proj not in orig_known and proj != enroll:
+                    issue["detail"] = "未纳入可信基线的新项目，需显式 --enroll 纳入，不自动建立信任"
+        alert_keys = sorted(set(gap_check.issue_key(i) for i in report["issues"]))
+        report["next_state"]["alerts"] = alert_keys
+        report["new_alert"] = bool(set(alert_keys) - orig_alerts)
+        report["next_state"]["known"] = sorted(
+            orig_known
+            | set(report["unsupported"])
+            | set(report["enrolled"])
+            | set(report["next_state"]["trusted"].keys())
+        )
 
     next_state = report["next_state"]
     tmp: Path | None = None
+    published = False
     try:
         tmp = _write_temp_state(state_path.parent, next_state)
         if init:
             os.link(tmp, state_path)
+            published = True
             _unlink_quiet(tmp)
             tmp = None
         else:
             os.replace(tmp, state_path)
+            published = True
             tmp = None
+    except FileExistsError:
+        _unlink_quiet(tmp)
+        return {"status": "STOP", "reason": "STATE_ALREADY_EXISTS", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
+    except ValueError as exc:
+        _unlink_quiet(tmp)
+        reason = "STATE_TOO_LARGE" if str(exc) == "STATE_TOO_LARGE" else "STATE_WRITE_FAILED"
+        return {"status": "STOP", "reason": reason, "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
+    except (OSError, UnicodeDecodeError):
+        _unlink_quiet(tmp)
+        if published:
+            return {
+                "status": "STOP",
+                "reason": "PUBLISHED_READBACK_UNVERIFIED",
+                "read_only_vault": True,
+                "state_written": True,
+                "published": True,
+                "readback_verified": False,
+                "action": "状态文件已落盘但发布后回读未核实，请保留现场并人工核对目标状态文件，勿自动重建。",
+            }, 2
+        return {"status": "STOP", "reason": "STATE_WRITE_FAILED", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
+
+    try:
         reloaded = _load_state(state_path, layout)
         if reloaded != next_state:
             raise ValueError("STATE_READBACK_MISMATCH")
-    except FileExistsError:
-        _unlink_quiet(tmp)
-        return {"status": "STOP", "reason": "STATE_ALREADY_EXISTS", "read_only_vault": True, "state_written": False}, 2
     except (OSError, ValueError, UnicodeDecodeError):
-        _unlink_quiet(tmp)
-        return {"status": "STOP", "reason": "STATE_WRITE_FAILED", "read_only_vault": True, "state_written": False}, 2
+        return {
+            "status": "STOP",
+            "reason": "PUBLISHED_READBACK_UNVERIFIED",
+            "read_only_vault": True,
+            "state_written": True,
+            "published": True,
+            "readback_verified": False,
+            "action": "状态文件已落盘但发布后回读未核实，请保留现场并人工核对目标状态文件，勿自动重建。",
+        }, 2
 
     out = dict(report)
     out["state_written"] = True
+    out["published"] = True
+    out["readback_verified"] = True
     out["new_alert_means_delivery"] = False
     out["can_move"] = False
     return out, (1 if out.get("issues") else 0)

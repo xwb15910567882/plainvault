@@ -1258,6 +1258,36 @@ class ReleaseApplyTests(IsolatedCase):
         self.assertEqual(approval_path.read_bytes(), third_party_bytes)
         self.assertFalse((backup / "G1-通用发布" / "正在发布.lock").exists())
 
+    def test_third_party_update_during_rollback_fsync_not_overwritten(self):
+        root, req, backup = self.setup_project("third-party-fsync-rollback", style="kb")
+        af = req["approval_file"]
+        approval_path = root / af
+        original_replace = os.replace
+        original_fsync = os.fsync
+        third_party_bytes = b"# third party edit during rollback fsync\n"
+        state = {"rollback_active": False, "injected": False}
+
+        def fail_current(src, dst):
+            if Path(dst) == root / "CURRENT.md":
+                state["rollback_active"] = True
+                raise OSError("模拟 CURRENT 写入失败")
+            return original_replace(src, dst)
+
+        def fsync_then_tamper(fd):
+            original_fsync(fd)
+            if state["rollback_active"] and not state["injected"]:
+                state["injected"] = True
+                approval_path.write_bytes(third_party_bytes)
+
+        with mock.patch.object(release_apply.os, "replace", side_effect=fail_current):
+            with mock.patch.object(release_apply.os, "fsync", side_effect=fsync_then_tamper):
+                with self.assertRaisesRegex(ValueError, "人工恢复项.*" + re.escape(af)):
+                    release_apply.publish(root, req, apply=True, backup_root=backup, today=self.TODAY)
+        self.assertTrue(state["injected"])
+        self.assertEqual(approval_path.read_bytes(), third_party_bytes)
+        self.assertFalse(any(p.name.startswith(".g1-") for p in root.iterdir()))
+        self.assertFalse((backup / "G1-通用发布" / "正在发布.lock").exists())
+
     def test_path_helpers_and_cli_example_apply_copy(self):
         root, req, backup = self.setup_project("helpers")
         for bad in (
@@ -1557,6 +1587,216 @@ class GuardStateTests(IsolatedCase):
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True)
                 self.assertFalse(junc.exists())
+
+    def _add_registered_project(self, vault: Path, name: str, *, version: str = "V1.0") -> None:
+        pdir = vault / "10-项目" / name
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "README.md").write_text("[CURRENT](CURRENT.md)\n", encoding="utf-8")
+        (pdir / "DECISIONS.md").write_text(f"# 初始批准：{name}\n", encoding="utf-8")
+        (pdir / f"规则-{version}.md").write_text(f"---\nversion: {version}\n---\n虚构\n", encoding="utf-8")
+        (pdir / "CURRENT.md").write_text(
+            f"**现行依据｜{name}。** [规则 {version}](<规则-{version}.md>) · [批准](DECISIONS.md)\n",
+            encoding="utf-8",
+        )
+        idx = vault / "AI-INDEX.md"
+        idx.write_text(idx.read_text(encoding="utf-8") + f"[{name}](10-项目/{name}/README.md)\n", encoding="utf-8")
+
+    def test_empty_state_no_auto_trust_and_explicit_single_enroll(self):
+        vault = self._build_vault("vault-empty-enroll")
+        state_file = self.work / "empty-state.json"
+        empty_state = {"schema": 2, "known": [], "trusted": {}, "alerts": []}
+        state_file.write_text(json.dumps(empty_state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 1) Normal run on empty state must NOT auto-trust existing registered project
+        out1, code1 = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-01")
+        self.assertEqual(code1, 1)
+        self.assertEqual(out1["status"], "WARN")
+        self.assertEqual(out1["enrolled"], [])
+        self.assertTrue(out1["new_alert"])
+        self.assertTrue(any(i["kind"] == "NEW_SCOPE" and i["project"] == "虚构报名" for i in out1["issues"]))
+        saved1 = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved1["trusted"], {})
+
+        # Repeat run dedups NEW_SCOPE alert
+        out2, code2 = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-02")
+        self.assertEqual(code2, 1)
+        self.assertFalse(out2["new_alert"])
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["trusted"], {})
+
+        # 2) Two newly registered projects + --enroll only trusts the named one
+        self._add_registered_project(vault, "新甲")
+        self._add_registered_project(vault, "新乙")
+        out_en, code_en = guard_state.run_guard_state(
+            str(vault), str(state_file), "2027-01-03", enroll="新甲"
+        )
+        self.assertEqual(code_en, 1)
+        self.assertEqual(out_en["enrolled"], ["新甲"])
+        self.assertTrue(any(i["kind"] == "NEW_SCOPE" and i["project"] == "新乙" for i in out_en["issues"]))
+        saved_en = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved_en["trusted"].keys()), {"新甲"})
+        self.assertNotIn("新乙", saved_en["trusted"])
+        self.assertNotIn("虚构报名", saved_en["trusted"])
+
+    def test_invalid_nested_state_returns_stop_and_preserves_bytes(self):
+        vault = self._build_vault("vault-bad-nested")
+        state_file = self.work / "bad-nested.json"
+        bad_payloads = (
+            {"schema": 2, "known": [], "trusted": {}, "alerts": [{}]},
+            {"schema": 2, "known": [123], "trusted": {}, "alerts": []},
+            {"schema": 2, "known": [], "trusted": {"x": {"versions": {}, "record": None}}, "alerts": []},
+            {
+                "schema": 2,
+                "known": [],
+                "trusted": {"x": {"versions": {"f": {"file": "a.md", "version": "BAD"}}, "record": None}},
+                "alerts": [],
+            },
+            {"schema": True, "known": [], "trusted": {}, "alerts": []},
+            {"schema": 2, "layout": "unknown", "known": [], "trusted": {}, "alerts": []},
+        )
+        for bad in bad_payloads:
+            raw = json.dumps(bad, ensure_ascii=False).encode("utf-8")
+            state_file.write_bytes(raw)
+            out, code = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-01")
+            self.assertEqual(code, 2, bad)
+            self.assertEqual(out["status"], "STOP", bad)
+            self.assertEqual(out["reason"], "STATE_INVALID", bad)
+            self.assertFalse(out["state_written"])
+            self.assertFalse(out["published"])
+            self.assertFalse(out["readback_verified"])
+            self.assertEqual(state_file.read_bytes(), raw, bad)
+
+    def test_multihop_fork_and_duplicate_batch_state_persistence(self):
+        vault = self.work / "vault-chain"
+        pdir = vault / "10-项目" / "链试验"
+        pdir.mkdir(parents=True)
+        (vault / "AI-POLICY.md").write_text("# 虚构规则\n", encoding="utf-8")
+        (vault / "AI-INDEX.md").write_text("[链试验](10-项目/链试验/README.md)\n", encoding="utf-8")
+        (pdir / "README.md").write_text("[CURRENT](CURRENT.md)\n", encoding="utf-8")
+        for v in ("V1.0", "V1.1", "V1.2"):
+            (pdir / f"规则-{v}.md").write_text(f"---\nversion: {v}\n---\n虚构 {v}\n", encoding="utf-8")
+        (pdir / "DECISIONS.md").write_text("# 批准记录\n", encoding="utf-8")
+        (pdir / "CURRENT.md").write_text(
+            "**现行依据｜链试验。** [规则 V1.0](<规则-V1.0.md>) · [批准](DECISIONS.md)\n",
+            encoding="utf-8",
+        )
+        state_file = self.work / "chain-state.json"
+        out_init, code_init = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-01", init=True)
+        self.assertEqual(code_init, 0, out_init)
+
+        # Valid multi-hop V1.0 -> V1.1 -> V1.2 advances persisted trusted state
+        (pdir / "DECISIONS.md").write_text(
+            "# 批准记录\n\n"
+            "## 2027-01-02\n"
+            "- 明确批准 Sentinel_DEMO_1 规则-V1.0.md → 规则-V1.1.md\n"
+            "- G1通用发布｜Sentinel_DEMO_1｜2027-01-02｜规则-V1.1.md｜规则-V1.0.md｜完整接替\n\n"
+            "## 2027-01-03\n"
+            "- 明确批准 Sentinel_DEMO_2 规则-V1.1.md → 规则-V1.2.md\n"
+            "- G1通用发布｜Sentinel_DEMO_2｜2027-01-03｜规则-V1.2.md｜规则-V1.1.md｜完整接替\n",
+            encoding="utf-8",
+        )
+        (pdir / "CURRENT.md").write_text(
+            "**现行依据｜链试验。** [规则 V1.2](<规则-V1.2.md>) · [批准](DECISIONS.md)\n",
+            encoding="utf-8",
+        )
+        out_mh, code_mh = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-05")
+        self.assertEqual(code_mh, 0, out_mh)
+        saved_mh = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved_mh["trusted"]["链试验"]["versions"]["./规则-{version}.md"]["version"], "V1.2")
+
+        # Fork & duplicate batch from a fresh V1.0 baseline must keep persisted trusted at V1.0
+        for case_name, decisions in (
+            (
+                "fork",
+                "# 批准记录\n\n## 2027-01-02\n"
+                "- 明确批准 Sentinel_DEMO_3 规则-V1.0.md → 规则-V1.1.md\n"
+                "- G1通用发布｜Sentinel_DEMO_3｜2027-01-02｜规则-V1.1.md｜规则-V1.0.md｜完整接替\n"
+                "- 明确批准 Sentinel_DEMO_4 规则-V1.0.md → 规则-V1.2.md\n"
+                "- G1通用发布｜Sentinel_DEMO_4｜2027-01-02｜规则-V1.2.md｜规则-V1.0.md｜完整接替\n",
+            ),
+            (
+                "dup-batch",
+                "# 批准记录\n\n## 2027-01-02\n"
+                "- 明确批准 Sentinel_DEMO_5 规则-V1.0.md → 规则-V1.1.md\n"
+                "- G1通用发布｜Sentinel_DEMO_5｜2027-01-02｜规则-V1.1.md｜规则-V1.0.md｜完整接替\n"
+                "- 明确批准 Sentinel_DEMO_5 规则-V1.1.md → 规则-V1.2.md\n"
+                "- G1通用发布｜Sentinel_DEMO_5｜2027-01-02｜规则-V1.2.md｜规则-V1.1.md｜完整接替\n",
+            ),
+        ):
+            cv = self.work / f"vault-{case_name}"
+            shutil.copytree(vault, cv)
+            cp = cv / "10-项目" / "链试验"
+            (cp / "DECISIONS.md").write_text("# 批准记录\n", encoding="utf-8")
+            (cp / "CURRENT.md").write_text(
+                "**现行依据｜链试验。** [规则 V1.0](<规则-V1.0.md>) · [批准](DECISIONS.md)\n",
+                encoding="utf-8",
+            )
+            cs = self.work / f"{case_name}-state.json"
+            self.assertEqual(guard_state.run_guard_state(str(cv), str(cs), "2027-01-01", init=True)[1], 0)
+            before_trusted = json.loads(cs.read_text(encoding="utf-8"))["trusted"]
+            (cp / "DECISIONS.md").write_text(decisions, encoding="utf-8")
+            (cp / "CURRENT.md").write_text(
+                "**现行依据｜链试验。** [规则 V1.2](<规则-V1.2.md>) · [批准](DECISIONS.md)\n",
+                encoding="utf-8",
+            )
+            out_bad, code_bad = guard_state.run_guard_state(str(cv), str(cs), "2027-01-05")
+            self.assertEqual(code_bad, 1, case_name)
+            self.assertTrue(out_bad["issues"], case_name)
+            after_trusted = json.loads(cs.read_text(encoding="utf-8"))["trusted"]
+            self.assertEqual(after_trusted, before_trusted, case_name)
+
+    def test_post_publish_readback_unverified_and_oversized_state(self):
+        vault = self._build_vault("vault-rb-size")
+        init_state = self.work / "init-rb.json"
+
+        # 1) --init post-publish readback failure reports state_written=True, published=True, readback_verified=False
+        with mock.patch.object(guard_state, "_load_state", side_effect=OSError("readback io")):
+            out_i, code_i = guard_state.run_guard_state(str(vault), str(init_state), "2027-01-01", init=True)
+        self.assertEqual(code_i, 2)
+        self.assertEqual(out_i["reason"], "PUBLISHED_READBACK_UNVERIFIED")
+        self.assertTrue(out_i["state_written"])
+        self.assertTrue(out_i["published"])
+        self.assertFalse(out_i["readback_verified"])
+        self.assertTrue(init_state.is_file())
+        self.assertEqual(json.loads(init_state.read_text(encoding="utf-8"))["schema"], 2)
+
+        # 2) update post-publish readback failure: first call loads prev, second call fails after os.replace
+        real_load = guard_state._load_state
+        calls = {"n": 0}
+
+        def fail_second_load(path, expected_layout):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise OSError("readback io after replace")
+            return real_load(path, expected_layout)
+
+        with mock.patch.object(guard_state, "_load_state", side_effect=fail_second_load):
+            out_u, code_u = guard_state.run_guard_state(str(vault), str(init_state), "2027-01-02")
+        self.assertEqual(code_u, 2)
+        self.assertEqual(out_u["reason"], "PUBLISHED_READBACK_UNVERIFIED")
+        self.assertTrue(out_u["state_written"])
+        self.assertTrue(out_u["published"])
+        self.assertFalse(out_u["readback_verified"])
+        self.assertTrue(init_state.is_file())
+
+        # 3) Oversized state rejected before writing (init and update)
+        big_init = self.work / "big-init.json"
+        with mock.patch.object(guard_state, "_MAX_STATE_BYTES", 16):
+            out_bi, code_bi = guard_state.run_guard_state(str(vault), str(big_init), "2027-01-01", init=True)
+        self.assertEqual(code_bi, 2)
+        self.assertEqual(out_bi["reason"], "STATE_TOO_LARGE")
+        self.assertFalse(out_bi["state_written"])
+        self.assertFalse(out_bi["published"])
+        self.assertFalse(big_init.exists())
+
+        valid_bytes = init_state.read_bytes()
+        with mock.patch.object(guard_state, "_MAX_STATE_BYTES", len(valid_bytes) + 1):
+            with mock.patch.object(guard_state, "_write_temp_state", side_effect=ValueError("STATE_TOO_LARGE")):
+                out_bu, code_bu = guard_state.run_guard_state(str(vault), str(init_state), "2027-01-03")
+        self.assertEqual(code_bu, 2)
+        self.assertEqual(out_bu["reason"], "STATE_TOO_LARGE")
+        self.assertFalse(out_bu["state_written"])
+        self.assertFalse(out_bu["published"])
+        self.assertEqual(init_state.read_bytes(), valid_bytes)
 
 
 class SafetyStaticTests(unittest.TestCase):

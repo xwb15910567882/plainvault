@@ -430,6 +430,9 @@ def publish(
                                 f.write(frozen[s])
                                 f.flush()
                                 os.fsync(f.fileno())
+                            if regular(paths[s]) != new_bytes[s]:
+                                skipped_third_party.append(s)
+                                continue
                             os.replace(tmp, paths[s])
                             check(regular(paths[s]) == frozen[s], "回退回读失败，人工核对备份")
                         finally:

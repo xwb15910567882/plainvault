@@ -181,6 +181,180 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(ci, 1)
         self.assertEqual(pi["reason"], "SKILL_METADATA_INCOMPLETE")
 
+    def test_triage_preview_windows_case_urlencoded_and_wikilink_refs(self) -> None:
+        inbox = self.vault / "inbox"
+        target_dir = self.vault / "projects" / "community" / "drafts"
+        for p in list(inbox.iterdir()):
+            if p.name != "README.md":
+                p.unlink()
+
+        (target_dir / "demo.md").write_text("existing lowercase file", encoding="utf-8")
+        (inbox / "Demo.md").write_text("case collision draft", encoding="utf-8")
+        (inbox / "CaseRef.md").write_text("case-different ref draft", encoding="utf-8")
+        (inbox / "my note.md").write_text("urlencoded space ref draft", encoding="utf-8")
+        (inbox / "wiki item.md").write_text("wikilink ref draft", encoding="utf-8")
+        (inbox / "clean-ok.md").write_text("clean unreferenced draft", encoding="utf-8")
+
+        ref_file = self.vault / "AI-INDEX.md"
+        ref_file.write_text(
+            ref_file.read_text(encoding="utf-8")
+            + "\n- caseref.md\n- [link](inbox/my%20note.md)\n- [[wiki item]]\n",
+            encoding="utf-8",
+        )
+        p, code = run_triage_preview(
+            str(self.vault),
+            target_dir_rel="projects/community/drafts",
+            ref_scope_rels=["AI-INDEX.md"],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(p["status"], WARN)
+        self.assertFalse(p["can_move"])
+        self.assertEqual(p["counts"]["total"], 5)
+        self.assertEqual(p["counts"]["review_candidate"], 1)
+        self.assertEqual(p["counts"]["hold"], 4)
+        reasons = [it["reason"] for it in p["items"]]
+        self.assertEqual(reasons.count("NAME_CONFLICT"), 1)
+        self.assertEqual(reasons.count("REFERENCED_IN_SCOPE"), 3)
+        self.assertEqual(reasons.count("READY_FOR_HUMAN_REVIEW"), 1)
+
+    def test_check_skills_rejects_non_skill_path_mismatch_and_duplicate(self) -> None:
+        import hashlib
+
+        pkg = self.work / "pkg-skill-neg"
+        pkg.mkdir()
+        (pkg / "vault").mkdir()
+        note = pkg / "vault" / "refs.md"
+        note_bytes = b"# not a skill\n"
+        note.write_bytes(note_bytes)
+        note_sha = hashlib.sha256(note_bytes).hexdigest().upper()
+
+        # 1) Arbitrary note under vault/ with matching SHA-256 -> SKILL_PATH_INVALID
+        (pkg / "SKILLS-INDEX.md").write_text(
+            "## refs\n\n- name: refs\n- version: 1.0\n- license: MIT\n"
+            f"- path: vault/refs.md\n- checksum: {note_sha}\n",
+            encoding="utf-8",
+        )
+        p1, c1 = run_check_skills(str(pkg))
+        self.assertEqual(c1, 1)
+        self.assertEqual(p1["reason"], "SKILL_PATH_INVALID")
+        self.assertEqual(p1["counts"]["verified"], 0)
+        self.assertFalse(p1["placement_verified"])
+
+        # 2) Wrong filename inside skills/<dir>/ -> SKILL_PATH_INVALID
+        sk_dir = pkg / "skills" / "demo-skill"
+        sk_dir.mkdir(parents=True)
+        wrong_file = sk_dir / "README.md"
+        wrong_file.write_bytes(note_bytes)
+        (pkg / "SKILLS-INDEX.md").write_text(
+            "## demo-skill\n\n- name: demo-skill\n- version: 1.0\n- license: MIT\n"
+            f"- path: skills/demo-skill/README.md\n- checksum: {note_sha}\n",
+            encoding="utf-8",
+        )
+        p2, c2 = run_check_skills(str(pkg))
+        self.assertEqual(c2, 1)
+        self.assertEqual(p2["reason"], "SKILL_PATH_INVALID")
+
+        # 3) Mismatched name vs directory -> SKILL_NAME_MISMATCH
+        valid_skill = sk_dir / "SKILL.md"
+        valid_skill.write_bytes(note_bytes)
+        (pkg / "SKILLS-INDEX.md").write_text(
+            "## other\n\n- name: other\n- version: 1.0\n- license: MIT\n"
+            f"- path: skills/demo-skill/SKILL.md\n- checksum: {note_sha}\n",
+            encoding="utf-8",
+        )
+        p3, c3 = run_check_skills(str(pkg))
+        self.assertEqual(c3, 1)
+        self.assertEqual(p3["reason"], "SKILL_NAME_MISMATCH")
+
+        # 4) Duplicate entry -> SKILL_DUPLICATE_ENTRY
+        (pkg / "SKILLS-INDEX.md").write_text(
+            "## demo-skill\n\n- name: demo-skill\n- version: 1.0\n- license: MIT\n"
+            f"- path: skills/demo-skill/SKILL.md\n- checksum: {note_sha}\n\n"
+            "## demo-skill\n\n- name: demo-skill\n- version: 1.0\n- license: MIT\n"
+            f"- path: skills/demo-skill/SKILL.md\n- checksum: {note_sha}\n",
+            encoding="utf-8",
+        )
+        p4, c4 = run_check_skills(str(pkg))
+        self.assertEqual(c4, 1)
+        self.assertEqual(p4["reason"], "SKILL_DUPLICATE_ENTRY")
+
+    def test_init_manifest_excludes_extra_files_and_handles_missing_unreadable(self) -> None:
+        from ops import governance
+
+        pkg_src = self.work / "pkg-manifest"
+        pkg_src.mkdir()
+        shutil.copy2(REPO_ROOT / "SKILLS-INDEX.md", pkg_src / "SKILLS-INDEX.md")
+        shutil.copytree(REPO_ROOT / "vault", pkg_src / "vault")
+        shutil.copytree(REPO_ROOT / "skills", pkg_src / "skills")
+        # Inject non-manifest personal file and hidden client config
+        (pkg_src / "vault" / "personal" / "extra.md").write_text("private extra", encoding="utf-8")
+        obs = pkg_src / "vault" / ".obsidian"
+        obs.mkdir()
+        (obs / "app.json").write_text('{"local": true}', encoding="utf-8")
+
+        target_ok = self.work / "manifest-target"
+        target_ok.mkdir()
+        p_ok, c_ok = run_init(str(target_ok), package_root=pkg_src)
+        self.assertEqual(c_ok, 0, p_ok)
+        self.assertEqual(p_ok["counts"]["files_created"], len(governance._INIT_MANIFEST))
+        self.assertEqual(p_ok["counts"]["verified"], len(governance._INIT_MANIFEST))
+        self.assertEqual(p_ok["partial_state"], "NONE")
+        self.assertFalse((target_ok / "vault" / "personal" / "extra.md").exists())
+        self.assertFalse((target_ok / "vault" / ".obsidian").exists())
+
+        # Missing required manifest file -> zero files written in target
+        (pkg_src / "vault" / "AI-POLICY.md").unlink()
+        target_miss = self.work / "manifest-miss"
+        target_miss.mkdir()
+        p_miss, c_miss = run_init(str(target_miss), package_root=pkg_src)
+        self.assertEqual(c_miss, 1)
+        self.assertEqual(p_miss["reason"], "SOURCE_TEMPLATE_MISSING")
+        self.assertEqual(p_miss["counts"]["files_created"], 0)
+        self.assertEqual(p_miss["partial_state"], "CLEAN")
+        self.assertEqual(list(target_miss.iterdir()), [])
+
+        # Unreadable source file -> zero files written and no path leakage
+        (pkg_src / "vault" / "AI-POLICY.md").write_text("# restored\n", encoding="utf-8")
+        target_unr = self.work / "manifest-unr"
+        target_unr.mkdir()
+        with mock.patch.object(governance, "_read_regular_bytes", return_value=(None, "UNREADABLE_FILE")):
+            p_unr, c_unr = run_init(str(target_unr), package_root=pkg_src)
+        self.assertEqual(c_unr, 1)
+        self.assertEqual(p_unr["reason"], "SOURCE_TEMPLATE_UNREADABLE")
+        self.assertEqual(p_unr["counts"]["files_created"], 0)
+        self.assertEqual(p_unr["partial_state"], "CLEAN")
+        self.assertNotIn(str(pkg_src), json.dumps(p_unr))
+        self.assertEqual(list(target_unr.iterdir()), [])
+
+        # Unreadable target directory -> UNKNOWN / UNREADABLE_DIR
+        target_dir_unr = self.work / "target-unr"
+        target_dir_unr.mkdir()
+        with mock.patch("os.scandir", side_effect=PermissionError("denied")):
+            p_du, c_du = run_init(str(target_dir_unr), package_root=pkg_src)
+        self.assertEqual(c_du, 1)
+        self.assertEqual(p_du["status"], UNKNOWN)
+        self.assertEqual(p_du["reason"], "UNREADABLE_DIR")
+
+        # Partial write failure -> MANUAL_CLEANUP_REQUIRED
+        target_part = self.work / "manifest-part"
+        target_part.mkdir()
+        real_open = Path.open
+        write_calls = {"n": 0}
+
+        def fail_second_xb(self_path, mode="r", *args, **kwargs):
+            if mode == "xb":
+                write_calls["n"] += 1
+                if write_calls["n"] >= 2:
+                    raise OSError("disk full")
+            return real_open(self_path, mode, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", fail_second_xb):
+            p_pt, c_pt = run_init(str(target_part), package_root=pkg_src)
+        self.assertEqual(c_pt, 1)
+        self.assertEqual(p_pt["reason"], "INIT_WRITE_FAILED")
+        self.assertEqual(p_pt["counts"]["files_created"], 1)
+        self.assertEqual(p_pt["partial_state"], "MANUAL_CLEANUP_REQUIRED")
+
     def test_init_empty_dir_succeeds_and_nonempty_rejected(self) -> None:
         # Prepare a sibling fake package root so empty_dir is NOT nested inside package_root
         pkg_src = self.work / "pkg-src"

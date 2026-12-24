@@ -86,6 +86,16 @@
    - 来源或归属不明（如 `IN-02`）：保持**原位待核（HOLD）**，绝不为凑分类强行移动。
    - 命中 L3 凭据红线（如 `IN-03`）：立即拦截并提示人工脱敏/移出，绝不入库。
 
+4. **只读预览命令（`ops triage-preview`）**：
+
+```sh
+python -B -m ops triage-preview --root vault --target-dir projects/community/drafts --ref-scope AI-INDEX.md
+```
+
+- `--target-dir`：显式声明拟迁入的目标相对目录（用于按大小写不敏感语义检查重名 `NAME_CONFLICT`）；省略时保留 `HOLD / DESTINATION_UNKNOWN`。
+- `--ref-scope`：可重复传入多个库内相对文件作为引用排查范围（禁止传入 `personal/`）；省略时保留 `HOLD / REF_SCOPE_INCOMPLETE`。排查覆盖大小写不敏感、`%XX` URL 编码空格与 `[[双链]]` 形式，但不递归未声明目录，无法确认的项一律保留 `HOLD`。
+- 所有输出恒保持 `can_move: false`，绝不移动文件或修改链接；规则检查仅作辅助，不替代人工审阅。
+
 ---
 
 ## 6. 跨助手与跨设备冷启动接续（G3）

@@ -22,7 +22,7 @@ python -B -X utf8 g1/release_apply.py --root <项目根> --request <请求.json>
 python -B -X utf8 g1/release_apply.py --root <项目根> --request <请求.json> --today YYYY-MM-DD --apply --backup-root <项目外已有备份目录>
 ```
 
-> **回退边界**：`release_apply.py` 按逐文件替换执行（先写批准记录、最后写 `CURRENT.md`）；若中途失败，仅回滚仍等于本次写入字节的目标。若检测到第三方并发更新，绝不覆盖第三方内容，而是将对应文件明列为**人工恢复项**，交人工核对备份。
+> **回退边界与前提**：`release_apply.py` 假设**单写入端**，按逐文件替换执行（先写批准记录、最后写 `CURRENT.md`）。若中途失败，在回退暂存完成刷盘后、执行替换前再次核对目标原字节：仅回滚仍等于本次写入字节的目标；若检测到第三方并发更新，绝不覆盖第三方内容，而是将对应文件明列为**人工恢复项**，交人工核对备份。本工具不承诺任意并发下的整批原子回退。
 
 ### 第 2 步：首次建立查漏可信基线（`guard_state.py --init`）
 
@@ -43,8 +43,9 @@ python -B -X utf8 g1/guard_state.py --root vault --layout community --state-file
 - 合法单跳或多跳完整接替链会推进对应健康项目的可信基线。
 - 断链、分叉、重复批号、缺批准、日期倒退或未来日期均触发告警并**保留该异常项目旧可信基线**（同库其他健康项目独立推进）。
 - `new_alert: true` 仅表示出现未曾记录的新异常，**不代表通知已送达**；同一异常连续运行二次时 `new_alert: false`（去重），修复恢复后再复发会重新置 `true`。
-- 状态文件缺失、JSON 损坏、布局不符或写入失败均返回 `STOP`（退出码 `2`），**保留原状态文件不变，绝不静默重建**。
-- 新项目首次登记且需显式纳入时，使用 `--enroll <项目名>`。
+- 状态文件缺失、JSON/结构损坏（含列表元素或可信记录字段非法）或布局不符均返回 `STOP`（退出码 `2`），**保留原状态文件不变，绝不静默重建**。
+- 写入前校验序列化结果不超过读取上限（超限返回 `STATE_TOO_LARGE`）。**发布前写入失败**（`published: false`、`state_written: false`）保留原状态文件不变；**已落盘但发布后回读未核实**返回 `PUBLISHED_READBACK_UNVERIFIED`（`state_written: true`、`published: true`、`readback_verified: false`、退出码 `2`），须保留现场并人工核对目标状态文件，**切勿自动删除或重建**。
+- 普通检查遇到空基线或新登记项目时**不会自动建立信任**（报 `NEW_SCOPE` 待核提示）；仅在显式指定 `--enroll <项目名>` 时纳入该**单个**指定项目，不顺带批准其他项目。
 
 ### 第 4 步：正式旧版与临时任务卡到期只读提名
 
@@ -78,6 +79,6 @@ python -B -X utf8 g1/rehearsal.py --root g1/examples/rehearsal-project --target 
 
 ## 2. 安全边界速记
 
-- 所有命令均要求显式路径与显式日期，仅使用 Python 3.12 标准库，不联网、不读取环境变量或系统时钟。
+- 仅使用 Python 3.12 标准库，不联网、不读取环境变量或系统时钟。需要日期参数的入口（`release_apply.py`、`gap_check.py`、`guard_state.py`、`nomination.py`、`temp_cards.py`）均要求显式传入日期；`receipt_inspector.py` 与 `rehearsal.py` 不接受日期参数。
 - `guard_state.py` 在首次文件访问前统一词法拦截 4 种 UNC 前缀与 Windows 盘根/盘相对路径，并逐段检查中间联接/符号链接。
 - 详细参数与样例清单见 [g1/README.md](../g1/README.md)。

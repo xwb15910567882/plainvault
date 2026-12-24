@@ -65,7 +65,7 @@ python -B -X utf8 g1/guard_state.py --root g1/examples/gap-check-vault --state-f
 python -B -X utf8 g1/guard_state.py --root g1/examples/gap-check-vault --state-file <库外状态.json> --today 2027-01-01
 ```
 
-`--init` 仅允许新建（已有文件拒绝覆盖）；损坏状态、布局不符或写入失败均返回 `STOP`（退出 `2`）并保留原文件不变。`new_alert` 仅表示出现新异常，不表示通知已送达。
+`--init` 仅允许新建（已有文件拒绝覆盖）；普通检查遇到空基线或新登记项目不会自动建立信任，仅显式 `--enroll <项目名>` 可纳入该单个项目。损坏状态（含嵌套字段非法）或布局不符返回 `STOP`（退出 `2`）并保留原文件不变；发布前失败（`published: false`）保留原文件不变，超限返回 `STATE_TOO_LARGE`；已落盘但发布后回读未核实返回 `PUBLISHED_READBACK_UNVERIFIED`（`state_written: true`、`published: true`、`readback_verified: false`），须保留现场并人工核对，切勿自动重建。`new_alert` 仅表示出现新异常，不表示通知已送达。
 
 预期：`gap_check.py` 示例为 `CHECKED`、无问题、无变更；`state_written` 为 `false`。缺回执、镜像冲突、锚点消失、文件族变化、项目移除/重新加入均保持旧基线失败封闭。
 
@@ -79,7 +79,7 @@ python -B -X utf8 g1/release_apply.py --root g1/examples/release-project --reque
 
 预期：`status=CHECKED`、`G1_preview[*].可移出=false`，源文件逐字节不变。预检不等于正式生效。
 
-安全启用路径（`--apply`）只在完整证据下可用：必须显式提供 `--backup-root`（位于项目根目录之外的既有目录），且请求中批准原文唯一、无否定措辞、批准记录已有，新旧文件同族同目录且内部版本头一致，所有将被读写的文件提供与内容一致的预期 SHA-256，`CURRENT.md`/`README.md` 的真实链接锚点覆盖每个文件族。事务顺序为批准记录先写、`CURRENT.md` 最后写；备份/暂存均回读；任何一步失败只回滚本次已写字节。**不要对示例目录直接执行 `--apply`**；如需演练，请把 `examples/release-project` 复制到包目录内隔离临时目录并准备项目外备份目录后运行，结束后清理该临时目录。示例演练只证明适配实现行为，不构成生产写入授权。
+安全启用路径（`--apply`）只在完整证据下可用：必须显式提供 `--backup-root`（位于项目根目录之外的既有目录），且请求中批准原文唯一、无否定措辞、批准记录已有，新旧文件同族同目录且内部版本头一致，所有将被读写的文件提供与内容一致的预期 SHA-256，`CURRENT.md`/`README.md` 的真实链接锚点覆盖每个文件族。假设**单写入端**，事务顺序为批准记录先写、`CURRENT.md` 最后写；备份/暂存均回读；任何一步失败时按逐文件条件回退（回退暂存刷盘后、替换前再次核对原字节），不覆盖第三方并发更新并明列人工恢复项，不承诺任意并发下的整批原子回退。**不要对示例目录直接执行 `--apply`**；如需演练，请把 `examples/release-project` 复制到包目录内隔离临时目录并准备项目外备份目录后运行，结束后清理该临时目录。示例演练只证明适配实现行为，不构成生产写入授权。
 
 ### 2.6 合成恢复/副本完整性预检 `rehearsal.py`
 
