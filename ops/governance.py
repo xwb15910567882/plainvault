@@ -635,10 +635,10 @@ def run_init(target_str: str, *, package_root: Path | None = None) -> tuple[dict
             dst_path = target / rel_path
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             with dst_path.open("xb") as handle:
+                created += 1
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-            created += 1
             rb, rb_err = _read_regular_bytes(dst_path)
             if rb_err is not None or rb is None or _sha256_bytes(rb) != expected:
                 return _fail(

@@ -355,6 +355,37 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(p_pt["counts"]["files_created"], 1)
         self.assertEqual(p_pt["partial_state"], "MANUAL_CLEANUP_REQUIRED")
 
+        # First-file os.fsync failure after exclusive open -> files_created=1, verified=0, MANUAL_CLEANUP_REQUIRED
+        target_fsync = self.work / "manifest-first-fsync"
+        target_fsync.mkdir()
+        with mock.patch("os.fsync", side_effect=OSError("first fsync failed")):
+            p_fs, c_fs = run_init(str(target_fsync), package_root=pkg_src)
+        self.assertEqual(c_fs, 1)
+        self.assertEqual(p_fs["status"], FAIL)
+        self.assertEqual(p_fs["reason"], "INIT_WRITE_FAILED")
+        self.assertEqual(p_fs["counts"], {"files_created": 1, "verified": 0})
+        self.assertEqual(p_fs["partial_state"], "MANUAL_CLEANUP_REQUIRED")
+        self.assertNotIn("No files were created.", p_fs.get("note", ""))
+        self.assertTrue((target_fsync / "SKILLS-INDEX.md").is_file())
+
+        # First-file pre-creation open("xb") failure -> files_created=0, verified=0, CLEAN, target empty
+        target_preopen = self.work / "manifest-preopen"
+        target_preopen.mkdir()
+
+        def fail_first_xb(self_path, mode="r", *args, **kwargs):
+            if mode == "xb":
+                raise PermissionError("cannot create")
+            return real_open(self_path, mode, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", fail_first_xb):
+            p_po, c_po = run_init(str(target_preopen), package_root=pkg_src)
+        self.assertEqual(c_po, 1)
+        self.assertEqual(p_po["status"], FAIL)
+        self.assertEqual(p_po["reason"], "INIT_WRITE_FAILED")
+        self.assertEqual(p_po["counts"], {"files_created": 0, "verified": 0})
+        self.assertEqual(p_po["partial_state"], "CLEAN")
+        self.assertEqual(list(target_preopen.iterdir()), [])
+
     def test_init_empty_dir_succeeds_and_nonempty_rejected(self) -> None:
         # Prepare a sibling fake package root so empty_dir is NOT nested inside package_root
         pkg_src = self.work / "pkg-src"
