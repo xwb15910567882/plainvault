@@ -22,6 +22,7 @@ from . import (
     exit_code_for,
     is_reparse_or_link,
     is_unc_or_device_path,
+    is_unsupported_windows_path_form,
     resolve_under_root,
     strip_link_target,
     validate_safe_dir,
@@ -415,7 +416,7 @@ def _check_snapshot(
             "counts": {"checked": 0},
         }
     report_path, path_err = validate_safe_file(snapshot_report or "")
-    if path_err in ("UNC_PATH_REJECTED", "UNSAFE_LINK_DETECTED"):
+    if path_err in ("UNC_PATH_REJECTED", "UNSAFE_LINK_DETECTED", "UNSUPPORTED_PATH_FORM"):
         return {
             "id": "snapshot.report",
             "status": FAIL,
@@ -464,6 +465,14 @@ def _check_snapshot(
     }
 
 
+def _lexical_path_error(path_str: str) -> str | None:
+    if is_unc_or_device_path(path_str):
+        return "UNC_PATH_REJECTED"
+    if is_unsupported_windows_path_form(path_str):
+        return "UNSUPPORTED_PATH_FORM"
+    return None
+
+
 def run_doctor(
     root_str: str,
     *,
@@ -478,19 +487,42 @@ def run_doctor(
     status/reason codes, and integer counts — never file contents, filenames,
     or absolute paths.
     """
-    # Reject UNC/network/device paths lexically before touching any path on disk.
-    if is_unc_or_device_path(root_str):
-        checks = [
-            {"id": "core.entries", "status": FAIL, "reason": "UNC_PATH_REJECTED", "counts": {"checked": 0}},
-            {"id": "projects.brief", "status": NOT_CONFIGURED, "reason": "NO_SPLIT_CURRENT", "counts": {"checked": 0}},
-            {"id": "projects.index", "status": UNKNOWN, "reason": "INDEX_UNAVAILABLE", "counts": {"registered": 0}},
-            {"id": "projects.links", "status": UNKNOWN, "reason": "INDEX_UNAVAILABLE", "counts": {"checked": 0}},
-            {
+    # Lexical preflight across ALL explicit path arguments before any filesystem IO.
+    root_lex_err = _lexical_path_error(root_str)
+    snap_lex_err = _lexical_path_error(snapshot_report) if snapshot_report is not None else None
+    if root_lex_err is not None or snap_lex_err is not None:
+        if snapshot_report is None and snapshot_source is None:
+            snap_check = {
                 "id": "snapshot.report",
-                "status": NOT_CONFIGURED if (snapshot_report is None and snapshot_source is None) else (FAIL if (snapshot_report and is_unc_or_device_path(snapshot_report)) else UNKNOWN),
-                "reason": "SNAPSHOT_NOT_CONFIGURED" if (snapshot_report is None and snapshot_source is None) else ("UNC_PATH_REJECTED" if (snapshot_report and is_unc_or_device_path(snapshot_report)) else "SNAPSHOT_REPORT_UNREADABLE"),
+                "status": NOT_CONFIGURED,
+                "reason": "SNAPSHOT_NOT_CONFIGURED",
+                "counts": {"checked": 0},
+            }
+        elif snap_lex_err is not None:
+            snap_check = {
+                "id": "snapshot.report",
+                "status": FAIL,
+                "reason": snap_lex_err,
+                "counts": {"checked": 0},
+            }
+        else:
+            snap_check = {
+                "id": "snapshot.report",
+                "status": UNKNOWN,
+                "reason": "PREFLIGHT_ABORTED",
+                "counts": {"checked": 0},
+            }
+        checks = [
+            {
+                "id": "core.entries",
+                "status": FAIL if root_lex_err is not None else UNKNOWN,
+                "reason": root_lex_err if root_lex_err is not None else "PREFLIGHT_ABORTED",
                 "counts": {"checked": 0},
             },
+            {"id": "projects.brief", "status": NOT_CONFIGURED, "reason": "NO_SPLIT_CURRENT", "counts": {"checked": 0}},
+            {"id": "projects.index", "status": UNKNOWN, "reason": "PREFLIGHT_ABORTED", "counts": {"registered": 0}},
+            {"id": "projects.links", "status": UNKNOWN, "reason": "PREFLIGHT_ABORTED", "counts": {"checked": 0}},
+            snap_check,
         ]
         checks.sort(key=lambda item: item["id"])
         overall = aggregate_status(checks)

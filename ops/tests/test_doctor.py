@@ -345,20 +345,57 @@ class DoctorTests(unittest.TestCase):
                 self.assertFalse(link_path.exists())
 
     def test_unc_paths_rejected_before_filesystem_access(self) -> None:
-        with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
-            with mock.patch.object(Path, "exists", side_effect=AssertionError("exists must not be called for UNC")):
-                payload, code = run_doctor(r"\\192.0.2.1\share\vault")
-                self.assertEqual(code, 1)
-                self.assertEqual(_check_by_id(payload, "core.entries")["reason"], "UNC_PATH_REJECTED")
-                self.assertEqual(m_lstat.call_count, 0)
+        unc_variants = (
+            r"\\192.0.2.1\share\vault",
+            "//192.0.2.1/share/vault",
+            "/\\example.invalid/share/vault",
+            "\\/example.invalid/share/vault",
+        )
+        for bad in unc_variants:
+            with self.subTest(role="root", path=bad):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
+                    with mock.patch.object(Path, "exists", side_effect=AssertionError("exists must not be called for UNC")):
+                        payload, code = run_doctor(bad)
+                        self.assertEqual(code, 1)
+                        self.assertEqual(payload["status"], FAIL)
+                        self.assertEqual(_check_by_id(payload, "core.entries")["reason"], "UNC_PATH_REJECTED")
+                        self.assertEqual(m_lstat.call_count, 0)
 
-        with mock.patch("ops.validate_safe_dir", return_value=(self.vault.resolve(), None)):
-            with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC report")) as m_lstat:
-                from ops.doctor import _check_snapshot
-                check = _check_snapshot(r"\\192.0.2.1\share\report.json", "demo", 7, None)
-                self.assertEqual(check["status"], FAIL)
-                self.assertEqual(check["reason"], "UNC_PATH_REJECTED")
-                self.assertEqual(m_lstat.call_count, 0)
+            with self.subTest(role="snapshot-report", path=bad):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC report")) as m_lstat:
+                    with mock.patch.object(Path, "exists", side_effect=AssertionError("exists must not be called for UNC report")):
+                        payload, code = run_doctor(str(self.vault), snapshot_report=bad, snapshot_source="demo")
+                        self.assertEqual(code, 1)
+                        self.assertEqual(payload["status"], FAIL)
+                        self.assertEqual(_check_by_id(payload, "snapshot.report")["reason"], "UNC_PATH_REJECTED")
+                        self.assertEqual(m_lstat.call_count, 0)
+
+    def test_windows_single_slash_and_drive_relative_rejected_vs_normal_relative(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows root-relative/drive-relative path forms only apply on Windows")
+
+        # Control: normal relative path passes.
+        rel_proc = _run_cli("doctor", "--root", "vault")
+        self.assertEqual(rel_proc.returncode, 0, rel_proc.stderr)
+        self.assertEqual(json.loads(rel_proc.stdout)["status"], PASS)
+
+        bad_forms = (r"\vault", "/vault", "C:vault")
+        for bad in bad_forms:
+            with self.subTest(role="root", path=bad):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for unsupported form")) as m_lstat:
+                    payload, code = run_doctor(bad)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(payload["status"], FAIL)
+                    self.assertEqual(_check_by_id(payload, "core.entries")["reason"], "UNSUPPORTED_PATH_FORM")
+                    self.assertEqual(m_lstat.call_count, 0)
+
+            with self.subTest(role="snapshot-report", path=bad):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for unsupported form")) as m_lstat:
+                    payload, code = run_doctor(str(self.vault), snapshot_report=bad, snapshot_source="demo")
+                    self.assertEqual(code, 1)
+                    self.assertEqual(payload["status"], FAIL)
+                    self.assertEqual(_check_by_id(payload, "snapshot.report")["reason"], "UNSUPPORTED_PATH_FORM")
+                    self.assertEqual(m_lstat.call_count, 0)
 
     def test_unreadable_entry_returns_unknown_and_nonzero(self) -> None:
         policy_path = self.vault / "AI-POLICY.md"

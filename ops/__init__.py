@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import stat
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
 __version__ = "0.1.0"
@@ -52,7 +52,27 @@ def is_unc_or_device_path(path_str: str) -> bool:
     """Lexically detect Windows UNC, network share, or device paths before any IO."""
     if not isinstance(path_str, str):
         return False
-    return path_str.startswith("\\\\") or path_str.startswith("//")
+    if len(path_str) >= 2 and path_str[0] in ("\\", "/") and path_str[1] in ("\\", "/"):
+        return True
+    try:
+        if PureWindowsPath(path_str).drive.startswith("\\\\"):
+            return True
+    except ValueError:
+        return True
+    return False
+
+
+def is_unsupported_windows_path_form(path_str: str) -> bool:
+    """Lexically detect Windows drive-relative or root-relative paths (e.g. \\dir, /dir, C:dir)."""
+    if os.name != "nt" or not isinstance(path_str, str):
+        return False
+    if is_unc_or_device_path(path_str):
+        return False
+    try:
+        pw = PureWindowsPath(path_str)
+    except ValueError:
+        return True
+    return bool(pw.drive) != bool(pw.root)
 
 
 def is_reparse_or_link(path: Path) -> bool:
@@ -118,6 +138,8 @@ def validate_explicit_path(path_str: str, *, expect_dir: bool) -> tuple[Path | N
         return None, "INVALID_DIRECTORY" if expect_dir else "INVALID_FILE"
     if is_unc_or_device_path(path_str):
         return None, "UNC_PATH_REJECTED"
+    if is_unsupported_windows_path_form(path_str):
+        return None, "UNSUPPORTED_PATH_FORM"
 
     anchor, raw_parts = _split_raw_components(path_str)
     if anchor is not None:

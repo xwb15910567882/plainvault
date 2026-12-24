@@ -156,17 +156,53 @@ class RestoreVerifyTests(unittest.TestCase):
         self.assertEqual(payload["reason"], "UNSAFE_LINK_DETECTED")
 
     def test_unc_network_paths_rejected_before_io(self) -> None:
-        with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
-            payload, code = run_verify_restore(r"\\192.0.2.1\share\src", str(self.dst))
-            self.assertEqual(code, 1)
-            self.assertEqual(payload["reason"], "UNC_PATH_REJECTED")
-            self.assertEqual(m_lstat.call_count, 0)
+        unc_variants = (
+            r"\\192.0.2.1\share\dir",
+            "//192.0.2.1/share/dir",
+            "/\\example.invalid/share/dir",
+            "\\/example.invalid/share/dir",
+        )
+        for bad in unc_variants:
+            with self.subTest(role="source", path=bad):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
+                    payload, code = run_verify_restore(bad, str(self.dst))
+                    self.assertEqual(code, 1)
+                    self.assertEqual(payload["reason"], "UNC_PATH_REJECTED")
+                    self.assertEqual(m_lstat.call_count, 0)
 
-        with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
-            payload, code = run_verify_restore(str(self.src), r"\\192.0.2.1\share\dst")
-            self.assertEqual(code, 1)
-            self.assertEqual(payload["reason"], "UNC_PATH_REJECTED")
-            self.assertEqual(m_lstat.call_count, 0)
+            with self.subTest(role="restored", path=bad):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
+                    payload, code = run_verify_restore(str(self.src), bad)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(payload["reason"], "UNC_PATH_REJECTED")
+                    self.assertEqual(m_lstat.call_count, 0)
+
+    def test_windows_single_slash_and_drive_relative_rejected_vs_normal_relative(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows root-relative/drive-relative path forms only apply on Windows")
+
+        # Control: normal relative paths pass.
+        rel_src = os.path.relpath(self.src, REPO_ROOT)
+        rel_dst = os.path.relpath(self.dst, REPO_ROOT)
+        rel_proc = _run_cli("verify-restore", "--source", rel_src, "--restored", rel_dst)
+        self.assertEqual(rel_proc.returncode, 0, rel_proc.stderr)
+        self.assertEqual(json.loads(rel_proc.stdout)["status"], PASS)
+
+        bad_forms = (r"\vault", "/vault", "C:vault")
+        for bad in bad_forms:
+            with self.subTest(role="source", path=bad):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for unsupported form")) as m_lstat:
+                    payload, code = run_verify_restore(bad, str(self.dst))
+                    self.assertEqual(code, 1)
+                    self.assertEqual(payload["reason"], "UNSUPPORTED_PATH_FORM")
+                    self.assertEqual(m_lstat.call_count, 0)
+
+            with self.subTest(role="restored", path=bad):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for unsupported form")) as m_lstat:
+                    payload, code = run_verify_restore(str(self.src), bad)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(payload["reason"], "UNSUPPORTED_PATH_FORM")
+                    self.assertEqual(m_lstat.call_count, 0)
 
     def test_windows_real_junction_entries_and_tree_rejected(self) -> None:
         if os.name != "nt":

@@ -42,7 +42,7 @@ python -B -m ops doctor --root vault --snapshot-report offline/report.json --sou
 
 退出码与状态说明：
 - **体检范围说明**：
-  - 入口路径（`--root`、`--snapshot-report`、`--source`、`--restored`）在首次文件系统访问前会纯词法拒绝 Windows UNC 网络共享路径（`UNC_PATH_REJECTED`），并逐段检查原始路径上的每一级目录（包含中间父目录）是否含符号链接、Windows 联接点或重解析点（`UNSAFE_LINK_DETECTED`）。
+  - 显式路径参数（`doctor` 的 `--root` 与 `--snapshot-report`，以及 `verify-restore` 的 `--source` 与 `--restored`；注意 `doctor --source` 是**来源标签**而非文件路径）在整次调用首次文件系统访问前，先统一做词法预检：拒绝 Windows UNC / 网络共享 / 设备路径（含 `\\`、`//`、`\/`、`/\` 混合分隔符，返回 `UNC_PATH_REJECTED`），并拒绝 Windows 下无盘符单斜杠/单反斜杠或无根斜杠盘相对路径（如 `\vault`、`/vault`、`C:vault`，返回 `UNSUPPORTED_PATH_FORM`），再沿原始路径逐段检查每一级目录（包含中间父目录）是否含符号链接、Windows 联接点或重解析点（`UNSAFE_LINK_DETECTED`）。
   - 拆分项目强制检查 `README.md`、`CURRENT.md`、`DECISIONS.md` 三文件；单页项目检查登记单文件。
   - 公开样板 `AI-INDEX.md` 中确需的 3 条同级包引用（`../docs/workflow.md`、`../skills/knowledge-system-workflow/SKILL.md`、`../skills/project-governance-workflow/SKILL.md`）按精确未经解码的白名单豁免，并在输出 `projects.links.counts.unverified_package_refs` 中明示未核验；其他任何 `../` 或编码路径均报 `PATH_ESCAPE`。
 - 聚合优先级：`FAIL > UNKNOWN > WARN > PASS`；未配置的可选项标 `NOT_CONFIGURED`，不参与聚合（若有效检查项为空则返回 `UNKNOWN`）。
