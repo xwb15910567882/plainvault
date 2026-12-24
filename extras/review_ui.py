@@ -109,7 +109,7 @@ def build_tk_window(state: ReviewUIStateMachine, root: Any) -> dict[str, Any]:
     import tkinter as tk
     from tkinter import ttk
 
-    root.title("PlainVault / 本心库 — 候选人工复核（仅隔离库，不写 Vault）")
+    root.title("本心库（PlainVault） — 候选人工复核（仅隔离库，不写 Vault）")
     root.geometry("860x520")
 
     outer = ttk.Frame(root, padding=10)
