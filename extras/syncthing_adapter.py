@@ -11,6 +11,7 @@ Security guarantees:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -24,6 +25,12 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 _MAX_KEY_BYTES = 4096
+_IDLE_STATES = frozenset({"idle"})
+_BUSY_STATES = frozenset(
+    {"scanning", "scan-waiting", "sync-preparing", "syncing", "sync-waiting", "cleaning", "clean-waiting"}
+)
+_ERROR_STATES = frozenset({"error"})
+_ALLOWED_STATES = _IDLE_STATES | _BUSY_STATES | _ERROR_STATES
 
 
 def _is_unc(path_str: str) -> bool:
@@ -153,19 +160,42 @@ def query_syncthing_folder(
     if not isinstance(status_data, dict) or not isinstance(comp_data, dict):
         raise LoopbackError("INVALID_SERVER_JSON")
 
-    state_str = str(status_data.get("state") or "unknown")
-    need_bytes = int(status_data.get("needBytes", 0)) if isinstance(status_data.get("needBytes", 0), int) else 0
-    need_items = int(status_data.get("needItems", 0)) if isinstance(status_data.get("needItems", 0), int) else 0
-    raw_pct = comp_data.get("completion", 0)
-    completion_pct = float(raw_pct) if isinstance(raw_pct, (int, float)) and not isinstance(raw_pct, bool) else 0.0
+    raw_state = status_data.get("state")
+    if not isinstance(raw_state, str) or raw_state not in _ALLOWED_STATES:
+        raise LoopbackError("INVALID_SYNCTHING_STATUS")
+    if "needBytes" not in status_data or "needItems" not in status_data:
+        raise LoopbackError("INVALID_SYNCTHING_STATUS")
+    need_bytes = status_data["needBytes"]
+    need_items = status_data["needItems"]
+    if type(need_bytes) is not int or need_bytes < 0 or type(need_items) is not int or need_items < 0:
+        raise LoopbackError("INVALID_SYNCTHING_STATUS")
+    if "completion" not in comp_data:
+        raise LoopbackError("INVALID_SYNCTHING_STATUS")
+    raw_pct = comp_data["completion"]
+    if (
+        isinstance(raw_pct, bool)
+        or not isinstance(raw_pct, (int, float))
+        or not math.isfinite(raw_pct)
+    ):
+        raise LoopbackError("INVALID_SYNCTHING_STATUS")
+    completion_pct = float(raw_pct)
+    if completion_pct < 0.0 or completion_pct > 100.0:
+        raise LoopbackError("INVALID_SYNCTHING_STATUS")
+
+    if raw_state in _ERROR_STATES:
+        out_status, out_reason = "FAIL", "SYNCTHING_FOLDER_ERROR"
+    elif raw_state in _BUSY_STATES or need_bytes > 0 or need_items > 0 or completion_pct < 100.0:
+        out_status, out_reason = "WARN", "SYNC_PENDING"
+    else:
+        out_status, out_reason = "PASS", "LOCAL_STATE_IDLE"
 
     return {
         "schema": 1,
-        "status": "WARN" if (need_bytes > 0 or need_items > 0) else "PASS",
-        "reason": "SYNC_PENDING" if (need_bytes > 0 or need_items > 0) else "LOCAL_STATE_IDLE",
+        "status": out_status,
+        "reason": out_reason,
         "read_only": True,
         "folder_id": folder_id,
-        "state": state_str,
+        "state": raw_state,
         "need_bytes": need_bytes,
         "need_items": need_items,
         "completion_pct": completion_pct,
@@ -199,7 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 1 if result.get("status") == "FAIL" else 0
 
 
 if __name__ == "__main__":

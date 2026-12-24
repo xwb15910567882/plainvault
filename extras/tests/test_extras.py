@@ -16,7 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -186,35 +186,83 @@ class LocalLLMTests(unittest.TestCase):
     def test_oversized_export_rejected_before_any_http_request(self) -> None:
         zip_path = self.work / "too_big.zip"
         db_path = self.work / "review.sqlite"
-        _build_demo_zip(zip_path, ["我长期偏好简洁说明。"])
+        # Build a real uncompressed valid ZIP > 2 MiB (default EXPORT_MAX_BYTES).
+        conv = [
+            {
+                "id": "conv-1",
+                "title": "虚构超限演练",
+                "current_node": "n1",
+                "mapping": {
+                    "n1": {
+                        "id": "n1",
+                        "parent": None,
+                        "message": {
+                            "id": "n1",
+                            "author": {"role": "user"},
+                            "content": {"content_type": "text", "parts": ["a" * (2 * 1024 * 1024 + 4096)]},
+                            "metadata": {},
+                        },
+                    }
+                },
+            }
+        ]
+        with ZipFile(zip_path, "x", ZIP_STORED) as zf:
+            zf.writestr("conversations.json", json.dumps(conv, ensure_ascii=False))
+        self.assertGreater(zip_path.stat().st_size, 2 * 1024 * 1024)
 
         with _MockServer(_llm_handler(lambda _: '{"candidate_ids":[1],"review_ids":[]}')) as srv:
             err = io.StringIO()
-            with mock.patch("closeout.readers.EXPORT_MAX_BYTES", 10):
-                with redirect_stderr(err):
-                    code = local_llm.main(
-                        [
-                            "screen",
-                            "--root",
-                            str(self.work),
-                            "--db",
-                            str(db_path),
-                            "--provider",
-                            "export",
-                            "--thread",
-                            "conv-1",
-                            "--input",
-                            str(zip_path),
-                            "--conversation",
-                            "conv-1",
-                            "--endpoint",
-                            srv.url,
-                            "--model",
-                            "demo-model",
-                        ]
-                    )
+            with redirect_stderr(err):
+                code = local_llm.main(
+                    [
+                        "screen",
+                        "--root",
+                        str(self.work),
+                        "--db",
+                        str(db_path),
+                        "--provider",
+                        "export",
+                        "--thread",
+                        "conv-1",
+                        "--input",
+                        str(zip_path),
+                        "--conversation",
+                        "conv-1",
+                        "--endpoint",
+                        srv.url,
+                        "--model",
+                        "demo-model",
+                    ]
+                )
             self.assertEqual(code, 1)
+            self.assertIn("SIZE_LIMIT", err.getvalue())
             self.assertEqual(len(srv.requests), 0)
+
+    def test_direct_send_rejects_sensitive_context_extra_fields_nonstr_and_dup_ids(self) -> None:
+        sender = local_llm.LoopbackOpenAISender("http://127.0.0.1:8080", "demo-model")
+        cases = (
+            (
+                [{"id": 1, "text": "安全文本", "context": "api_key=TESTONLY_CTX_SECRET_888"}],
+                "NON_EMPTY_CONTEXT_FORBIDDEN",
+            ),
+            (
+                [{"id": 1, "text": "安全文本", "context": "", "extra": "leak"}],
+                "UNDECLARED_ROW_FIELD",
+            ),
+            (
+                [{"id": 1, "text": 123, "context": ""}],
+                "INVALID_ROW_TEXT",
+            ),
+            (
+                [{"id": 1, "text": "第一条", "context": ""}, {"id": 1, "text": "第二条", "context": ""}],
+                "DUPLICATE_ROW_ID",
+            ),
+        )
+        with mock.patch.object(local_llm, "loopback_request_json") as m_req:
+            for bad_body, expected_err in cases:
+                with self.subTest(expected_err=expected_err), self.assertRaisesRegex(ValueError, expected_err):
+                    sender.send(bad_body)
+            self.assertEqual(m_req.call_count, 0)
 
     def test_bad_model_replies_write_zero_candidates(self) -> None:
         bad_replies = (
@@ -383,7 +431,16 @@ class ReviewUITests(unittest.TestCase):
             root.destroy()
 
 
-def _syncthing_handler(api_key: str, *, redirect: bool = False):
+def _syncthing_handler(
+    api_key: str,
+    *,
+    redirect: bool = False,
+    status_obj: dict[str, object] | None = None,
+    comp_obj: dict[str, object] | None = None,
+):
+    default_status: dict[str, object] = {"state": "idle", "needBytes": 0, "needItems": 0}
+    default_comp: dict[str, object] = {"completion": 100}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
@@ -411,9 +468,9 @@ def _syncthing_handler(api_key: str, *, redirect: bool = False):
             if self.path == "/rest/system/ping":
                 self._send_json(200, {"ping": "pong"})
             elif self.path.startswith("/rest/db/status?folder="):
-                self._send_json(200, {"state": "idle", "needBytes": 0, "needItems": 0})
+                self._send_json(200, status_obj if status_obj is not None else default_status)
             elif self.path.startswith("/rest/db/completion?folder="):
-                self._send_json(200, {"completion": 100})
+                self._send_json(200, comp_obj if comp_obj is not None else default_comp)
             else:
                 self._send_json(404, {"error": "not_found"})
 
@@ -459,6 +516,52 @@ class SyncthingAdapterTests(unittest.TestCase):
             syncthing_adapter.query_syncthing_folder("http://127.0.0.1:8384", str(self.key_file), "bad/id")
         with self.assertRaisesRegex(LoopbackError, "UNC_PATH_REJECTED"):
             syncthing_adapter.query_syncthing_folder("http://127.0.0.1:8384", r"\\192.0.2.1\share\key.txt", "demo-kb")
+
+    def test_syncthing_rejects_reflected_key_empty_error_and_invalid_numbers(self) -> None:
+        # 1) Reflected secret in `state` is rejected and NEVER echoed in stdout/stderr
+        with _MockServer(_syncthing_handler(self.api_key, status_obj={"state": self.api_key, "needBytes": 0, "needItems": 0})) as srv:
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = syncthing_adapter.main(
+                    ["--endpoint", srv.url, "--api-key-file", str(self.key_file), "--folder", "demo-kb"]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("INVALID_SYNCTHING_STATUS", err.getvalue())
+            self.assertNotIn(self.api_key, out.getvalue())
+            self.assertNotIn(self.api_key, err.getvalue())
+
+        # 2) Empty status or empty completion object -> INVALID_SYNCTHING_STATUS
+        for st_obj, cp_obj in (
+            ({}, {"completion": 100}),
+            ({"state": "idle", "needBytes": 0, "needItems": 0}, {}),
+            ({"state": "idle", "needBytes": -1, "needItems": 0}, {"completion": 100}),
+            ({"state": "idle", "needBytes": 0, "needItems": False}, {"completion": 100}),
+            ({"state": "idle", "needBytes": 0, "needItems": 0}, {"completion": 101}),
+            ({"state": "idle", "needBytes": 0, "needItems": 0}, {"completion": -1}),
+            ({"state": "idle", "needBytes": 0, "needItems": 0}, {"completion": "100"}),
+        ):
+            with self.subTest(st=st_obj, cp=cp_obj):
+                with _MockServer(_syncthing_handler(self.api_key, status_obj=st_obj, comp_obj=cp_obj)) as srv:
+                    with self.assertRaisesRegex(LoopbackError, "INVALID_SYNCTHING_STATUS"):
+                        syncthing_adapter.query_syncthing_folder(srv.url, str(self.key_file), "demo-kb")
+
+        # 3) state="error" with zero pending counts MUST return FAIL (exit 1), never PASS
+        with _MockServer(_syncthing_handler(self.api_key, status_obj={"state": "error", "needBytes": 0, "needItems": 0})) as srv:
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = syncthing_adapter.main(
+                    ["--endpoint", srv.url, "--api-key-file", str(self.key_file), "--folder", "demo-kb"]
+                )
+            self.assertEqual(code, 1)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["status"], "FAIL")
+            self.assertEqual(payload["reason"], "SYNCTHING_FOLDER_ERROR")
+
+        # 4) state="syncing" with zero pending counts MUST return WARN / SYNC_PENDING
+        with _MockServer(_syncthing_handler(self.api_key, status_obj={"state": "syncing", "needBytes": 0, "needItems": 0})) as srv:
+            res = syncthing_adapter.query_syncthing_folder(srv.url, str(self.key_file), "demo-kb")
+            self.assertEqual(res["status"], "WARN")
+            self.assertEqual(res["reason"], "SYNC_PENDING")
 
     def test_windows_real_junction_key_file_rejected(self) -> None:
         if os.name != "nt":

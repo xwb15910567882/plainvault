@@ -6,9 +6,9 @@
 
 ### 1.1 本机 OpenAI 兼容 LLM 筛选适配器（`extras/local_llm.py`）
 
-- 仅允许**字面量回环 IP**（`127.0.0.1` 或 `::1`），拒绝域名（含 `localhost`）、公网/局域网地址、凭据 URL、查询参数与代理。
+- 仅允许**字面量回环 IP**（标准回环地址段，如 `127.0.0.1`、`::1`），拒绝域名（含 `localhost`）、公网/局域网地址、凭据 URL、查询参数与代理。
 - 禁用所有 HTTP `3xx` 重定向（命中立即终止，不发第二次请求）。
-- 先校验端点并读取/校验显式导出文件（超限压缩包在发起 HTTP 请求前即被拒绝），发送前再次执行 `is_safe_for_screening`（含 `SENSITIVE` 与 `p3_safe` 组合）拦截。
+- 先校验端点并读取/校验显式导出文件（超限压缩包在发起 HTTP 请求前即被拒绝），发送前再次执行 `is_safe_for_screening`（含 `SENSITIVE` 与 `p3_safe` 组合）拦截；发送器仅序列化重新构造的 `{id, text, context: ""}`，拒绝非空 `context`、额外字段、非字符串原文与重复编号。
 - 仅接受严格编号 JSON 回复 `{"candidate_ids": [...], "review_ids": [...]}`，拒绝重复编号、越界/虚构编号、额外字段或转述摘要；所有留档原文均来自原始导出，不信任模型改写。
 
 ```sh
@@ -36,6 +36,7 @@ python -B -m extras.review_ui --root <隔离目录> --db <隔离数据库.sqlite
 ### 1.3 Syncthing 回环只读状态适配器（`extras/syncthing_adapter.py`）
 
 - 仅发出 `GET` 请求（`/rest/system/ping`、`/rest/db/status`、`/rest/db/completion`），严格限定字面量回环 IP、禁重定向、禁代理。
+- 严格校验响应字段：仅接受已知文件夹状态（`idle` / 同步与扫描中 / `error`），拒绝透传任意文本或缺失/非法/越界数值；`error` 返回 `FAIL`（退出 `1`），同步中或完成度 `< 100` 返回 `WARN`。
 - API Key 仅从显式 `--api-key-file`（普通文件 `<= 4096` 字节，拒绝符号链接/Windows 联接与 UNC 路径）读取，绝不回显。
 - **边界声明**：本机只读状态空闲**不独立证明**远端设备已完成接收或回读。
 
@@ -46,8 +47,8 @@ python -B -m extras.syncthing_adapter \
   --folder <目录ID>
 ```
 
-## 2. 支持平台与测试
+## 2. 实测与未实测证据边界
 
-- 主验收环境：**Windows + Python 3.12+**（含真实本地回环 HTTP 模拟服务器测试、Windows 真实联接测试与 Tkinter 窗口构建冒烟）。
-- macOS / Linux 保持标准库跨平台兼容，**尚未完成实机验收**。
+- **已实测（Windows + Python 3.12+ 隔离虚构样本）**：字面量回环模拟服务器单元测试、重定向单请求截断、真实超限（`> 2 MiB`）ZIP 零请求、敏感 `context` 与额外字段拦截、Syncthing 反射密钥/空对象/`error`/非法数值拒绝、Tkinter 无头回退与窗口组件构建冒烟、Windows 真实联接拦截。
+- **未实机验收（不得视为已通过）**：真实本机 LLM 推理服务（如 llama.cpp / Ollama）、真实 Syncthing 守护进程、Tkinter 人工交互点击验收、真实外部桌面客户端自动加载、macOS / Linux 实机。
 - 测试命令：`python -B -m unittest discover -s extras/tests -v`

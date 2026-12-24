@@ -1,6 +1,6 @@
 # 本心库 / 素卷库（PlainVault）
 
-> Personal AI Knowledge Base 开源入口包 · 一套本地优先、可跨助手与跨设备接续、低维护、可审计的个人知识与工作连续性入口包。
+> 个人 AI 知识库与工作连续性开源入口包 · 一套本地优先、可跨助手与跨设备接续、低维护、可审计的个人知识与工作连续性入口包。
 
 本目录为**独立可复制包**，无需安装脚本，也不依赖特定模型或在线聊天历史。
 
@@ -65,6 +65,9 @@
   - **统一运维体检、镜像、治理与初始化**：`python -B -m ops doctor --root vault`、`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`、`python -B -m ops verify-restore --source <冻结源> --restored <独立恢复目录>`、`python -B -m ops triage-preview --root vault --target-dir <目标目录> --ref-scope <范围文件>`（`--ref-scope` 可重复）、`python -B -m ops conflicts --root vault`、`python -B -m ops check-skills --root .`、`python -B -m ops init --target <已存在空目录>`（详见 [恢复与对账](docs/recovery.md)、[工作流手册](docs/workflow.md)、[同步与定时参考](docs/sync-and-schedule.md) 与 [G1 串联指南](docs/g1-guide.md)）。
   - **专项工具**：先读 [离线接续](offline/README.md)、[版本管理](g1/README.md)、[候选整理](closeout/README.md)、[P2 可选扩展](extras/README.md) 或 [受监督冷归档指南](docs/cold-archive.md)，按需选择。
 - **支持平台口径**：当前主验收环境为 **Windows + Python 3.12+**；代码保持跨平台标准库兼容，macOS / Linux 尚未完成实机验收。
+- **验收与证据口径**：
+  - **已在 Windows + Python 3.12+ 隔离虚构环境验证**：`ops`、`g1`、`offline`、`closeout`、`extras` 单元测试、真实 Windows 联接拦截、Tkinter 窗口组件构建冒烟及全新目录离线命令行实走。
+  - **尚未完成真机/外部验收（不得视为已通过）**：真实本机 LLM 推理服务、真实 Syncthing 守护进程、真实 Kopia 加密备份介质、跨设备实际接收与回读、外部桌面客户端自动加载规则/技能、Tkinter 人工点击交互验收，以及 macOS / Linux 实机。
 - **测试环境说明**：运行 `ops`、`offline`、`closeout` 测试套件需要当前工作目录允许创建和清理临时目录（`g1` 须显式指定 `--workdir`）。若在受限 Windows 沙箱中遇到临时目录 ACL 拒绝（`WinError 5`），请记录为环境权限阻断，不要降低安全检查或修改断言。
 - **同步不是备份**：多端同步仅传输文件变更，无法替代独立快照与恢复验证。
 - **技能加载需独立核实**：将 `skills/` 复制到本机不代表客户端已自动发现或加载，也不自动授予写入、上传或删除权限。

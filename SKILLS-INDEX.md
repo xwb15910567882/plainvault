@@ -9,7 +9,7 @@
 - name: knowledge-system-workflow
 - purpose: 通用本地知识库的开始工作、结束工作、里程碑检查点与跨助手轻量接力入口
 - trigger: 开始工作、结束工作、明确新建或接入持久项目、知识库状态检查或显式调用（普通问答与讨论触发词不触发）
-- source: Personal AI Knowledge Base 公开包内置通用适配技能
+- source: 本心库 / 素卷库（PlainVault）公开包内置通用适配技能（历史首发基线：Personal AI Knowledge Base）
 - version: 2026-12-24-v1.0
 - scope: public-template
 - status: approved
@@ -26,7 +26,7 @@
 - name: project-governance-workflow
 - purpose: 审核和优化已有治理文件的项目，处理规则冲突、过期状态、版本与审批证据、重复维护和发布回读
 - trigger: 显式调用，或要求审核/优化已有正式治理入口的项目文档
-- source: Personal AI Knowledge Base 公开包内置通用适配技能
+- source: 本心库 / 素卷库（PlainVault）公开包内置通用适配技能（历史首发基线：Personal AI Knowledge Base）
 - version: 2026-12-24-v1.0
 - scope: public-template
 - status: approved

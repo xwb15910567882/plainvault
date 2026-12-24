@@ -79,16 +79,31 @@ class LoopbackOpenAISender:
     def send(self, body: list[dict[str, object]]) -> str:
         if not isinstance(body, list) or not body:
             raise ValueError("INVALID_BATCH")
-        if len(enc(body)) > 12000:
-            raise ValueError("SAFE_ITEM_TOO_LARGE")
+        sanitized_body: list[dict[str, object]] = []
         valid_ids: set[int] = set()
         for row in body:
-            if not isinstance(row, dict) or type(row.get("id")) is not int:
+            if not isinstance(row, dict):
                 raise ValueError("INVALID_BATCH")
-            text = str(row.get("text", ""))
+            keys = set(row.keys())
+            if not ({"id", "text"} <= keys <= {"id", "text", "context"}):
+                raise ValueError("UNDECLARED_ROW_FIELD")
+            row_id = row["id"]
+            if type(row_id) is not int:
+                raise ValueError("INVALID_BATCH")
+            if row_id in valid_ids:
+                raise ValueError("DUPLICATE_ROW_ID")
+            text = row["text"]
+            if not isinstance(text, str):
+                raise ValueError("INVALID_ROW_TEXT")
+            context = row.get("context", "")
+            if not isinstance(context, str) or context != "":
+                raise ValueError("NON_EMPTY_CONTEXT_FORBIDDEN")
             if not is_safe_for_screening(text):
                 raise ValueError("PRIVACY_GATE_REQUIRED")
-            valid_ids.add(int(row["id"]))
+            valid_ids.add(row_id)
+            sanitized_body.append({"id": row_id, "text": text, "context": ""})
+        if len(enc(sanitized_body)) > 12000:
+            raise ValueError("SAFE_ITEM_TOO_LARGE")
 
         payload = {
             "model": self.model,
@@ -96,7 +111,7 @@ class LoopbackOpenAISender:
             "max_tokens": 256,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(body, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(sanitized_body, ensure_ascii=False)},
             ],
         }
         raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
