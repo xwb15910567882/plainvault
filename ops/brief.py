@@ -42,8 +42,8 @@ _MAX_READ_BYTES = 2 * 1024 * 1024
 
 # Deterministic private-path guards (aid only; NOT an automatic redaction guarantee).
 _WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]")
-_UNC_IN_TEXT_RE = re.compile(r"(?<!:)(?:\\\\|//|\\/|/\\)[A-Za-z0-9_.-]+[\\/][A-Za-z0-9_.-]+")
-_POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:/Users/|/home/|/root/|~/)[A-Za-z0-9._-]+")
+_UNC_IN_TEXT_RE = re.compile(r"(?<!:)(?:\\\\|//|\\/|/\\)[^\s\\/'\"`<>()\[\]{}]+[\\/][^\s\\/'\"`<>()\[\]{}]+")
+_POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:/Users/|/home/|/root/|~/)[^\s\\/'\"`<>()\[\]{}]+")
 _PRIVATE_SEGMENTS = frozenset({
     "users",
     "appdata",
@@ -125,12 +125,12 @@ def _has_private_path_in_source(source_rel: str) -> bool:
 
 
 def _has_private_path_in_body(body: str) -> bool:
-    if _WIN_DRIVE_PATH_RE.search(body):
-        return True
-    if _POSIX_HOME_RE.search(body):
-        return True
-    # Ignore URLs with explicit scheme like https://host/path before scanning UNC patterns.
+    # Strip URLs with explicit scheme (e.g. https://example.invalid/a/b) before scanning path patterns.
     without_urls = re.sub(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s)\]>]+", " ", body)
+    if _WIN_DRIVE_PATH_RE.search(without_urls):
+        return True
+    if _POSIX_HOME_RE.search(without_urls):
+        return True
     if _UNC_IN_TEXT_RE.search(without_urls):
         return True
     if _PRIVATE_SEG_IN_TEXT_RE.search(without_urls):

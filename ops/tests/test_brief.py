@@ -299,14 +299,73 @@ class BriefTests(unittest.TestCase):
                         self.assertEqual(p_cfm["reason"], expected_reason)
                         self.assertEqual(m_lstat.call_count, 0)
 
+    def test_same_short_id_conflict_and_missing_source_rejected(self) -> None:
+        # Conflict: pre-existing mirror file with different content
+        p_init, c_init = run_brief_sync(str(self.vault), self.current_rel, str(self.out_dir))
+        self.assertEqual(c_init, 0)
+        short_rev = p_init["short_revision_id"]
+        full_rev = p_init["source_revision_id"]
+        mirror = self.out_dir / f"current-brief_{short_rev}.md"
+        tampered = mirror.read_bytes() + b"tamper"
+        mirror.write_bytes(tampered)
+
+        ps, cs = run_brief_sync(str(self.vault), self.current_rel, str(self.out_dir))
+        self.assertEqual(cs, 1)
+        self.assertEqual(ps["reason"], "POINTER_MISMATCH")
+        self.assertFalse(ps["written"])
+        self.assertEqual(mirror.read_bytes(), tampered)
+
+        pc, cc = run_brief_compare(str(self.vault), self.current_rel, str(self.out_dir))
+        self.assertEqual(cc, 1)
+        self.assertEqual(pc["reason"], "POINTER_MISMATCH")
+
+        pm, cm = run_brief_confirm(str(self.vault), self.current_rel, str(self.out_dir), full_rev, str(self.record))
+        self.assertEqual(cm, 1)
+        self.assertEqual(pm["reason"], "POINTER_MISMATCH")
+        self.assertFalse(self.record.exists())
+
+        # Missing source across commands
+        self.current_path.unlink()
+        doc, err, code = run_brief_show(str(self.vault), self.current_rel)
+        self.assertIsNone(doc)
+        self.assertEqual(code, 1)
+        assert err is not None
+        self.assertEqual(err["reason"], "CURRENT_UNVERIFIED")
+
+        p_ms, c_ms = run_brief_sync(str(self.vault), self.current_rel, str(self.out_dir))
+        self.assertEqual(c_ms, 1)
+        self.assertEqual(p_ms["reason"], "CURRENT_UNVERIFIED")
+
+        p_mc, c_mc = run_brief_compare(str(self.vault), self.current_rel, str(self.out_dir))
+        self.assertEqual(c_mc, 1)
+        self.assertEqual(p_mc["reason"], "CURRENT_UNVERIFIED")
+
+        p_mf, c_mf = run_brief_confirm(str(self.vault), self.current_rel, str(self.out_dir), full_rev, str(self.record))
+        self.assertEqual(c_mf, 1)
+        self.assertEqual(p_mf["reason"], "CURRENT_UNVERIFIED")
+
     def test_private_path_guard_in_body_and_source_rel(self) -> None:
-        # 1) Body containing synthetic private host paths must be rejected cleanly
+        # 0) Ordinary URLs (including /home/ segment) must pass
+        self.current_path.write_text(
+            "<!-- current-brief:start -->\n- link: https://example.invalid/a/b and https://example.invalid/home/page\n<!-- current-brief:end -->\n",
+            encoding="utf-8",
+        )
+        doc_ok, _warn_ok, code_ok = run_brief_show(str(self.vault), self.current_rel)
+        self.assertEqual(code_ok, 0)
+        assert doc_ok is not None
+
+        # 1) Body containing synthetic private host paths (including Unicode/Chinese) must be rejected
         body_samples = (
             "C:/Users/SYNTHETIC_ONLY/item",
             "/home/synthetic_user/notes.md",
             r"\\fileserver\share\doc.md",
             "projects/.codex/sessions.jsonl",
+            r"\\server\资料\notes",
+            "//主机/share/notes",
+            "/home/示例/work",
+            "~/中文/notes",
         )
+        dummy_rev = "A" * 64
         for sample in body_samples:
             with self.subTest(sample=sample):
                 self.current_path.write_text(
@@ -318,12 +377,24 @@ class BriefTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 assert err is not None
                 self.assertEqual(err["reason"], "PRIVATE_PATH_DETECTED")
-                self.assertNotIn(sample, json.dumps(err))
+                self.assertNotIn(sample, json.dumps(err, ensure_ascii=False))
 
                 ps, cs = run_brief_sync(str(self.vault), self.current_rel, str(self.out_dir))
                 self.assertEqual(cs, 1)
                 self.assertEqual(ps["reason"], "PRIVATE_PATH_DETECTED")
+                self.assertNotIn(sample, json.dumps(ps, ensure_ascii=False))
                 self.assertEqual(list(self.out_dir.iterdir()), [])
+
+                pcmp, ccmp = run_brief_compare(str(self.vault), self.current_rel, str(self.out_dir))
+                self.assertEqual(ccmp, 1)
+                self.assertEqual(pcmp["reason"], "PRIVATE_PATH_DETECTED")
+                self.assertNotIn(sample, json.dumps(pcmp, ensure_ascii=False))
+
+                pcfm, ccfm = run_brief_confirm(str(self.vault), self.current_rel, str(self.out_dir), dummy_rev, str(self.record))
+                self.assertEqual(ccfm, 1)
+                self.assertEqual(pcfm["reason"], "PRIVATE_PATH_DETECTED")
+                self.assertNotIn(sample, json.dumps(pcfm, ensure_ascii=False))
+                self.assertFalse(self.record.exists())
 
         # 2) Relative source path containing identifiable private directory segment
         bad_dir = self.vault / "projects" / "Users" / "demo"
@@ -415,6 +486,29 @@ class BriefTests(unittest.TestCase):
         )
         self.assertEqual(c_rec, 1)
         self.assertEqual(p_rec["reason"], "UNSAFE_RECORD_PATH")
+
+        # UNC variants for --out-dir and --record rejected with zero IO
+        for bad in (r"\\192.0.2.1\share\x", "//192.0.2.1/share/x", "/\\example.invalid/x", "\\/example.invalid/x"):
+            with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called for UNC")) as m_lstat:
+                p_u, c_u = run_brief_sync(str(self.vault), self.current_rel, bad)
+                self.assertEqual(c_u, 1)
+                self.assertEqual(p_u["reason"], "UNC_PATH_REJECTED")
+                p_ur, c_ur = run_brief_confirm(str(self.vault), self.current_rel, str(self.out_dir), rev, bad)
+                self.assertEqual(c_ur, 1)
+                self.assertEqual(p_ur["reason"], "UNC_PATH_REJECTED")
+                self.assertEqual(m_lstat.call_count, 0)
+
+        # Windows root-relative / drive-relative for --out-dir and --record rejected with zero IO
+        if os.name == "nt":
+            for bad in (r"\mirrors", "/mirrors", "C:mirrors"):
+                with mock.patch("os.lstat", side_effect=AssertionError("lstat must not be called")) as m_lstat:
+                    p_w, c_w = run_brief_sync(str(self.vault), self.current_rel, bad)
+                    self.assertEqual(c_w, 1)
+                    self.assertEqual(p_w["reason"], "UNSUPPORTED_PATH_FORM")
+                    p_wr, c_wr = run_brief_confirm(str(self.vault), self.current_rel, str(self.out_dir), rev, bad)
+                    self.assertEqual(c_wr, 1)
+                    self.assertEqual(p_wr["reason"], "UNSUPPORTED_PATH_FORM")
+                    self.assertEqual(m_lstat.call_count, 0)
 
         proc = _run_cli(
             "brief", "confirm", "--root", str(self.vault), "--current", self.current_rel,

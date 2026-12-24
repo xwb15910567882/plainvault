@@ -159,7 +159,7 @@
   - 换聊提示词、库外持久工作接续、固定文件名项目手工接替与五类隐私演练：[handoff.md](handoff.md)
   - 个人信息逐项人工复核改动单模板：[personal-change.md](../vault/templates/personal-change.md)（不触发自动写入）
 - **跨平台 `current-brief` 镜像管理（推荐）**：
-  - 与保留兼容的旧入口 `python -IB offline/offline.py brief` 不同，`python -B -m ops brief` 强制使用库内相对 `source_path`，并在所有显式路径（含 `--current`）首次文件访问前执行词法预检。`--out-dir` 与 `--record` 的父目录必须已存在且不可与 `--root` 互为父子或重叠：
+  - 与保留兼容的旧入口 `python -IB offline/offline.py brief` 不同，`python -B -m ops brief` 强制使用库内相对 `source_path`，并在所有显式路径（含 `--current`）首次文件访问前执行词法预检。镜像目录（`--out-dir`）须已存在且与 `--root` 无包含或重叠关系；确认记录（`--record`）的父目录须已存在且记录文件本身须位于 `--root` 之外（允许放在与库同级的外部目录）：
     - 本地查看：`python -B -m ops brief show --root vault --current projects/community/CURRENT.md`
     - 生成镜像：`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`（独占硬链接原子新建，同版同内容免写，冲突拒绝覆盖，文件系统不支持独占发布时明确失败不回退覆盖；保留旧版镜像不自动归档）
     - 只读比对：`python -B -m ops brief compare --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`
