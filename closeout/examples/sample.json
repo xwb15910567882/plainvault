@@ -1,0 +1,27 @@
+[
+  {
+    "id": "conv-1",
+    "title": "虚构活动",
+    "current_node": "n1",
+    "mapping": {
+      "n1": {
+        "id": "n1",
+        "parent": null,
+        "children": [],
+        "message": {
+          "id": "n1",
+          "author": {
+            "role": "user"
+          },
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "我长期偏好先列活动日期。"
+            ]
+          },
+          "create_time": 1600000000
+        }
+      }
+    }
+  }
+]

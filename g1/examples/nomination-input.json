@@ -1,0 +1,63 @@
+{
+  "project": "虚构社区报名",
+  "family": "报名说明",
+  "active": "V1.2",
+  "entry_evidence": "CURRENT.md:1 虚构现行行",
+  "approval_evidence": "DECISIONS.md:2 虚构批准",
+  "readback": true,
+  "versions": [
+    {
+      "version": "V1.2",
+      "predecessor": "V1.1",
+      "formal": true,
+      "full_replacement": true,
+      "release_evidence": "DECISIONS.md:10 虚构正式发布",
+      "release_batch": "BATCH-A",
+      "batch_evidence": "DECISIONS.md:10 虚构批准",
+      "batch_final": true,
+      "effective_on": "2026-11-01",
+      "references": [],
+      "reference_reviewed": true,
+      "hard_keep": false,
+      "rollback_open": false,
+      "identity_verified": true
+    },
+    {
+      "version": "V1.1",
+      "predecessor": "V1.0",
+      "formal": true,
+      "full_replacement": true,
+      "release_evidence": "DECISIONS.md:11 虚构正式发布",
+      "release_batch": "BATCH-B",
+      "batch_evidence": "DECISIONS.md:11 虚构批准",
+      "batch_final": true,
+      "effective_on": "2026-10-01",
+      "references": [],
+      "reference_reviewed": true,
+      "hard_keep": false,
+      "rollback_open": false,
+      "identity_verified": true
+    },
+    {
+      "version": "V1.0",
+      "predecessor": "无",
+      "formal": true,
+      "full_replacement": true,
+      "release_evidence": "DECISIONS.md:12 虚构正式发布",
+      "release_batch": "BATCH-C",
+      "batch_evidence": "DECISIONS.md:12 虚构批准",
+      "batch_final": true,
+      "effective_on": "2026-09-01",
+      "references": [
+        {
+          "role": "历史追溯",
+          "where": "README.md:3 虚构追溯链接"
+        }
+      ],
+      "reference_reviewed": true,
+      "hard_keep": false,
+      "rollback_open": false,
+      "identity_verified": true
+    }
+  ]
+}

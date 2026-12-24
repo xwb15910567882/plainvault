@@ -1,0 +1,18 @@
+{
+  "schema": 2,
+  "trusted": {
+    "虚构报名": {
+      "versions": {
+        "./报名说明-{version}.md": {
+          "file": "报名说明-V1.1.md",
+          "version": "V1.1"
+        }
+      },
+      "record": "DECISIONS.md"
+    }
+  },
+  "known": [
+    "虚构报名"
+  ],
+  "alerts": []
+}

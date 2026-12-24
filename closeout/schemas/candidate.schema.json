@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Personal AI Knowledge Candidate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "created_at",
+    "type",
+    "content",
+    "source",
+    "assertion",
+    "verification",
+    "sensitivity",
+    "status"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^cand-[A-Za-z0-9-]+$"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "type": {
+      "enum": [
+        "profile",
+        "preference",
+        "goal",
+        "project",
+        "decision",
+        "knowledge",
+        "event"
+      ]
+    },
+    "content": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "quote"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capture_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "assertion": {
+      "enum": [
+        "user_explicit",
+        "source_verified",
+        "agent_inference"
+      ]
+    },
+    "verification": {
+      "enum": [
+        "confirmed",
+        "source_checked",
+        "pending",
+        "conflict"
+      ]
+    },
+    "sensitivity": {
+      "enum": [
+        "public",
+        "internal",
+        "sensitive"
+      ]
+    },
+    "status": {
+      "enum": [
+        "pending",
+        "approved",
+        "rejected",
+        "merged",
+        "needs_source",
+        "duplicate",
+        "archived"
+      ]
+    },
+    "proposed_target": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "review_due": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date"
+    },
+    "decision": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "layout": "community",
+  "trusted": {
+    "community": {
+      "record": "DECISIONS.md",
+      "versions": {
+        "docs/registration-{version}.md": {
+          "file": "docs/registration-v0.1.md",
+          "version": "v0.1"
+        }
+      }
+    }
+  },
+  "known": [
+    "community"
+  ],
+  "alerts": []
+}

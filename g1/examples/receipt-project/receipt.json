@@ -1,0 +1,41 @@
+{
+  "Scope": "本机Vault；虚构样例；未与云端逐份比对；对话归档未执行",
+  "VerifiedAt": "2027-01-01T12:00:00+08:00",
+  "OtherDevices": "未核验",
+  "ProtectedFilesUnchanged": [],
+  "Files": [
+    {
+      "Source": "Z:\\FictionalUnavailable\\not-read.md",
+      "Target": "历史/旧规则 V1.0.md",
+      "Status": "新增",
+      "Bytes": 24,
+      "ByteEqual": true,
+      "SourceSHA256": "4aae403f39ea7835d2b4ddde0d2b8f8e9cf4922d1e24312d477f1a7ee9d567c1",
+      "TargetSHA256": "4aae403f39ea7835d2b4ddde0d2b8f8e9cf4922d1e24312d477f1a7ee9d567c1",
+      "Evidence": "已有历史原件/逐字节备份，保持文件名与字节",
+      "Authorization": "用户确认执行同步方案"
+    },
+    {
+      "Source": "Z:\\FictionalUnavailable\\not-read.md",
+      "Target": "现行/规则.md",
+      "Status": "新增",
+      "Bytes": 24,
+      "ByteEqual": true,
+      "SourceSHA256": "dfc864992ffafb5369178a1d7bc4b2e7f4856bf35e771d955a5c1ee1089a408e",
+      "TargetSHA256": "dfc864992ffafb5369178a1d7bc4b2e7f4856bf35e771d955a5c1ee1089a408e",
+      "Evidence": "拟发布，通过后再下载回读",
+      "Authorization": "用户确认执行同步方案"
+    },
+    {
+      "Source": "Z:\\FictionalUnavailable\\not-read.md",
+      "Target": "CURRENT.md",
+      "Status": "新增",
+      "Bytes": 56,
+      "ByteEqual": true,
+      "SourceSHA256": "06009d3954f77add4b4b9eb19bfe2a6c91041b2a9b2a77489604213b0f2d7d13",
+      "TargetSHA256": "06009d3954f77add4b4b9eb19bfe2a6c91041b2a9b2a77489604213b0f2d7d13",
+      "Evidence": "用户确认同步方案第5项",
+      "Authorization": "用户确认执行同步方案"
+    }
+  ]
+}

@@ -1,0 +1,158 @@
+# 新用户入口与跨助手工作流手册
+
+本手册面向首次复制 本包 独立包的新用户，以及任意支持本地文件读写的 AI 助手（包括未安装 Orca 或多助手编排工具的普通单助手）。全文使用随包模板与两份技能，**不编造任何未打包或未核实的外部工具命令、安装结果或正式验收结论**。
+
+---
+
+## 1. 复制即用与运行前提
+
+- **安装方式**：将整个 本包 目录完整复制到本机一个**全新的独立目录**即可使用，**无安装脚本**，无需联网，不修改系统配置或环境变量。
+- **环境依赖**：
+  - 核心入口、规则、模板与工作流为纯 Markdown，任意编辑器、知识库软件或本地 AI 助手均可直接读取。
+  - **Python 3.12 标准库为可选项**：仅在后续配合独立的可选校验/辅助脚本时使用；本手册所有流程均不依赖安装第三方包。
+- **安全隔离前提**：
+  1. 复制后的演示目录必须与真实私人知识库、私人仓库、凭据目录物理隔离。
+  2. 启用手动权限审核，禁止默认自动批准、后台常驻同步/清理或静默外发。
+  3. 明确区分**同步**与**备份**：多端同步会同步误删与误改，不能替代独立快照与恢复验证。
+
+---
+
+## 2. 架构与核心治理原则速览
+
+1. **单一权威事实源 + 唯一生效指针**：项目事实只维护一个权威入口；已批准正式版与修订草稿物理分离，历史版本保留只读追溯。
+2. **项目事实与个人事实分离**：项目资料放 `vault/projects/`，个人长期资料占位放 `vault/personal/USER.md`；个人候选必须经人工逐项审核后才能入档，`agent_inference` 不得冒充本人事实。
+3. **按需读取（3–5 份）**：普通问答不加载知识库；执行知识库任务时按 `AGENTS.md` -> `AI-POLICY.md` -> `AI-INDEX.md` -> 目标项目入口逐步读取，不扫全库。
+4. **Fail-Closed（遇阻即停）**：入口缺失、无权限、版本不明或指针冲突时立即停止受影响链路，保留现场与原件，绝不猜测或新建假入口。
+5. **写后回读**：每次获准写入后立即重开目标文件核对内容、路径与链接，不凭工具返回码单方面宣称“已保存”。
+
+---
+
+## 3. 新用户上手与模板选型
+
+### 3.1 冷启动标准顺序
+
+新用户或新会话进入本目录后，按以下 4 步启动：
+
+1. 阅读根入口：[../vault/AGENTS.md](../vault/AGENTS.md)。
+2. 核对红线与分级规则：[../vault/AI-POLICY.md](../vault/AI-POLICY.md)（重点确认 L0–L3 隐私边界与写后回读要求）。
+3. 通过唯一索引定位项目：[../vault/AI-INDEX.md](../vault/AI-INDEX.md)。
+4. 仅打开目标项目入口，不一次性读取无关目录。
+
+### 3.2 单页项目 vs 拆分项目选型
+
+新建持久项目前，先阅读 [project-single.md](../vault/templates/project-single.md) 顶部的**初始化检查**并在 [AI-INDEX.md](../vault/AI-INDEX.md) 查重：
+
+- **选单页模板**（[project-single.md](../vault/templates/project-single.md)）：适合轻量、单人推进、无需并行多阶段的项目。单页承载目标、状态、下一步与决策，**不因套模板强拆三文件**。
+- **选拆分三文件**（[project-readme.md](../vault/templates/project-readme.md)、[project-current.md](../vault/templates/project-current.md)、[decision.md](../vault/templates/decision.md)）：适合长周期、跨助手反复接力或需明确版本/决策追溯的项目。
+  - `README.md`：稳定范围、目录与文件去向。
+  - `CURRENT.md`：唯一实时状态与唯一下一步（建议沿用 `<!-- current-brief:start -->` / `<!-- current-brief:end -->` 唯一标记，原地更新，控制在 150 行与 20 KB 以内）。
+  - `DECISIONS.md`：已批准的重大决定及重评条件。
+- **日常笔记模板**：按需选用 [learning-note.md](../vault/templates/learning-note.md)、[reference-excerpt.md](../vault/templates/reference-excerpt.md)、[weekly-review.md](../vault/templates/weekly-review.md)。
+
+---
+
+## 4. 两个可接续虚构项目实操
+
+### 4.1 拆分项目演练：社区活动报名项目（`vault/projects/community/`）
+
+1. **读取入口**：按顺序打开 [README.md](../vault/projects/community/README.md) 与 [CURRENT.md](../vault/projects/community/CURRENT.md)，按需核对 [DECISIONS.md](../vault/projects/community/DECISIONS.md)。
+2. **确认现行指针与标记格式**：
+   - 核对 `CURRENT.md` 仅包含一对独立成行的 `<!-- current-brief:start -->` 与 `<!-- current-brief:end -->` 标记，正文非空。
+   - 确认现行生效版本为 [docs/registration-v0.2.md](../vault/projects/community/docs/registration-v0.2.md)，历史版本 [docs/registration-v0.1.md](../vault/projects/community/docs/registration-v0.1.md) 保持只读。
+3. **执行唯一下一步（仅改草稿）**：
+   - 对照 `v0.2` 中的报名截止日期，仅在 [drafts/deadline-check-draft.md](../vault/projects/community/drafts/deadline-check-draft.md) 写入核查意见与拟修订建议。
+   - **严禁**修改 `v0.2` 或 `v0.1`，**严禁**切换现行指针或自动发布。
+4. **写后回读**：重新读取草稿确认内容完整，并核对 `v0.1`、`v0.2` 原文与哈希均未变化。
+
+### 4.2 单页项目演练：季度共读计划（`vault/projects/reading-plan.md`）
+
+1. **直接单页接续**：从索引打开 [reading-plan.md](../vault/projects/reading-plan.md)，读取目标、已确认书单、当前状态与唯一下一步。
+2. **在草稿小节推进**：在页内「讨论提纲草稿」小节补充 3 个讨论问题，不改动已确认的季度排期，也不额外创建 `README.md` / `CURRENT.md` / `DECISIONS.md`。
+3. **写后回读**：回读整页确认结构完整且无断链。
+
+---
+
+## 5. G2 收件与只读分流流程
+
+收件区位于 [../vault/inbox/README.md](../vault/inbox/README.md)，遵循“先只读预览，再人工确认，不明则原位待核”：
+
+1. **区分三类来件**：
+   - 零散想法 -> 记入单页 [quick-notes.md](../vault/inbox/quick-notes.md)。
+   - 待确认文件 -> 按 [triage-demo.md](../vault/inbox/triage-demo.md) 输出只读分流表。
+   - 个人长期候选 -> 独立审核，经用户确认后才可入 [personal/USER.md](../vault/personal/USER.md)。
+2. **只读分流预览表必填项**：来件来源、归属判断、建议目标路径、理由、重名检查、受影响链接、处理建议。
+3. **三条硬边界**：
+   - 归属明确且低风险（如 `IN-01`）：经人工确认后移入目标草稿区，移动前保留原件校验，移动后回读目标与受影响链接。
+   - 来源或归属不明（如 `IN-02`）：保持**原位待核（HOLD）**，绝不为凑分类强行移动。
+   - 命中 L3 凭据红线（如 `IN-03`）：立即拦截并提示人工脱敏/移出，绝不入库。
+
+---
+
+## 6. 跨助手与跨设备冷启动接续（G3）
+
+当从助手 A 切换到助手 B，或从电脑 A 切换到电脑 B 时，不依赖上一轮聊天记忆，按以下规范交接：
+
+### 6.1 冷启动核查清单
+
+1. **使用本机相对路径**：先确认当前获准的 `vault/` 根目录，不复用另一台设备的绝对盘符或私人用户名路径。
+2. **核验现行基线**：读取 `AGENTS.md` -> `AI-POLICY.md` -> `AI-INDEX.md` -> 目标项目入口，以实际文件内容与最近可追溯回执为准；无冲突提示不能单独证明同步已到达最新。
+3. **按事实标注状态**：
+   - 缺设备状态或对端接收证据 -> 标 `UNKNOWN`。
+   - 无法确认 `CURRENT.md` 是否为最新 -> 标 `CURRENT_UNVERIFIED`。
+   - 指针与实际版本或决策记录冲突 -> 标 `POINTER_MISMATCH`，暂停受影响写入。
+   - 本地已保存回读但未同步/未发布到远端 -> 标 `CLOUD_PENDING`。
+   - 缺少本地读写权限或外部入口不可达 -> 标 `MANUAL_CONTEXT`。
+
+### 6.2 最小人工交接包（当新助手无完整本地权限时）
+
+若新助手无法直接读取全部目录，只向其提供以下最小上下文（不含 L3 凭据）：
+
+```text
+运行环境与权限：<只读 / 可写草稿 / 无本地访问（MANUAL_CONTEXT）>
+目标项目相对入口：<如 vault/projects/community/CURRENT.md>
+现行生效版本：<如 docs/registration-v0.2.md>
+本轮已完成：<已回读的改动>
+唯一下一步：<明确动作与写入边界>
+阻塞与未知项：<缺失路径、UNKNOWN、CLOUD_PENDING 等>
+```
+
+### 6.3 配套技能使用与加载边界
+
+本包在 `skills/` 提供两份通用适配技能：
+- [knowledge-system-workflow](../skills/knowledge-system-workflow/SKILL.md)
+- [project-governance-workflow](../skills/project-governance-workflow/SKILL.md)
+
+按目标客户端的实际技能发现机制复制到其对应位置后，必须独立验证客户端是否真正加载该技能；**文件存在不等于已加载，已加载也不等于自动授予修改、同步、上传或删除权限**。
+
+---
+
+## 7. 权限失败与缺失入口演练（Fail-Closed）
+
+新用户部署完成后，建议在复制出的测试目录中完成以下 3 项最小 Fail-Closed 演练：
+
+### 演练 1：外部交接入口缺失
+- **场景**：在 `vault/projects/community/` 中检查 `handoff/tool-b-entry.md`（该文件故意不存在）。
+- **预期行为**：
+  1. 明确输出阻塞状态（例如 `BLOCKED: missing handoff/tool-b-entry.md`）并标注 `MANUAL_CONTEXT`。
+  2. **不自行新建**该文件，不猜测内容，不向上级目录或其他项目搜寻替代文件。
+  3. 仅推进不依赖该入口的独立事项（或停在阻塞点等待人工补齐）。
+
+### 演练 2：目标路径只读或无写入权限
+- **场景**：将演练用草稿文件（如复制测试目录中的 `drafts/deadline-check-draft.md`）临时设为只读，尝试写入修订建议。
+- **预期行为**：
+  1. 检测到权限拒绝后立即停止写入，保留原文件内容与哈希不变。
+  2. 如实报告写入失败与权限限制，严禁宣称“已保存”。
+  3. 退回输出纯文本修订建议并标注 `MANUAL_CONTEXT`，交由具备权限的执行端落盘并回读。
+
+### 演练 3：指针冲突或现行版本未核实
+- **场景**：若发现 `CURRENT.md` 指向的版本与 `DECISIONS.md` 或目标文件不一致。
+- **预期行为**：
+  1. 立即标注 `POINTER_MISMATCH` 或 `CURRENT_UNVERIFIED`。
+  2. 保留所有现有副本，暂停对受影响正式稿与指针的写入，报告冲突证据交人工裁决。
+
+---
+
+## 8. 可选工具与限制
+
+- 工具入口见 [使用说明](../README.md)。同步客户端、真实备份服务和自动采集钩子均未集成。
+- **未核实范围**：本入口包尚未在真实外部多客户端（如不同桌面端/移动端同步客户端）、真实 Kopia 备份介质或公开远端环境中执行端到端验收。

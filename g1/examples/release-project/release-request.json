@@ -1,0 +1,28 @@
+{
+  "project": "虚构报名",
+  "approval_id": "Sentinel_FICTIONAL_RELEASE_01",
+  "approval_line": "- 用户明确批准新版完整接替：报名规则-V1.1.md；直接前版：报名规则-V1.0.md；Sentinel_FICTIONAL_RELEASE_01",
+  "approval_file": "DECISIONS.md",
+  "changes": [
+    {
+      "old": "报名规则-V1.0.md",
+      "new": "报名规则-V1.1.md",
+      "old_version": "V1.0",
+      "new_version": "V1.1"
+    }
+  ],
+  "anchors": [
+    {
+      "file": "CURRENT.md",
+      "kind": "link",
+      "family": 0,
+      "before": "**现行依据｜虚构样例。** [报名规则 V1.0](<报名规则-V1.0.md>) · [批准](DECISIONS.md)"
+    }
+  ],
+  "expected": {
+    "DECISIONS.md": "380ee4dfce98d1ddeec7f7027a3f521c15c99ff9ae2d9fa5bfccaacfe069ba39",
+    "CURRENT.md": "9b51d37963b61fcb4c0a60758389d93aa1924ed9803cc828759f876ef83b6334",
+    "报名规则-V1.0.md": "8e88cd029315f4bb4454df5984b95646e7a17763312ff3d0cf1589454913fbef",
+    "报名规则-V1.1.md": "99e7a1566c949e81572122d07680f51d2949e3bf583e6bdf0fe8f384f0ecbc95"
+  }
+}
