@@ -107,21 +107,45 @@ def _stat_regular_single(path: Path, *, reject_hardlinks: bool = True) -> tuple[
     return st, None
 
 
+def _file_identity(st: os.stat_result) -> tuple[int, int] | None:
+    """Return (st_dev, st_ino) when both are non-zero ints, else None."""
+    dev = getattr(st, "st_dev", 0)
+    ino = getattr(st, "st_ino", 0)
+    if isinstance(dev, int) and isinstance(ino, int) and dev != 0 and ino != 0:
+        return (dev, ino)
+    return None
+
+
+def _read_checked_regular_with_id(
+    path: Path,
+    *,
+    reject_hardlinks: bool = True,
+    max_bytes: int = _DEFAULT_MAX_READ_BYTES,
+) -> tuple[bytes | None, tuple[int, int] | None, str | None]:
+    st, err = _stat_regular_single(path, reject_hardlinks=reject_hardlinks)
+    if err is not None or st is None:
+        return None, None, err or "UNREADABLE_FILE"
+    if st.st_size > max_bytes:
+        return None, None, "FILE_TOO_LARGE"
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None, None, "UNREADABLE_FILE"
+    return data, _file_identity(st), None
+
+
 def _read_checked_regular(
     path: Path,
     *,
     reject_hardlinks: bool = True,
     max_bytes: int = _DEFAULT_MAX_READ_BYTES,
 ) -> tuple[bytes | None, str | None]:
-    st, err = _stat_regular_single(path, reject_hardlinks=reject_hardlinks)
-    if err is not None or st is None:
-        return None, err or "UNREADABLE_FILE"
-    if st.st_size > max_bytes:
-        return None, "FILE_TOO_LARGE"
-    try:
-        return path.read_bytes(), None
-    except OSError:
-        return None, "UNREADABLE_FILE"
+    data, _fid, err = _read_checked_regular_with_id(
+        path,
+        reject_hardlinks=reject_hardlinks,
+        max_bytes=max_bytes,
+    )
+    return data, err
 
 
 def resolve_vault_target(
@@ -508,6 +532,12 @@ def run_safe_write(
     if stg_err is not None or tmp_stage is None:
         return _fail(stg_err or "STAGING_FSYNC_FAILED", state="NOT_WRITTEN", backup_name=backup_name)
 
+    stage_st, stage_st_err = _stat_regular_single(tmp_stage, reject_hardlinks=True)
+    if stage_st_err is not None or stage_st is None:
+        _remove_quiet(tmp_stage)
+        return _fail("STAGING_FSYNC_FAILED", state="NOT_WRITTEN", backup_name=backup_name)
+    published_identity = _file_identity(stage_st)
+
     # Step C: Pre-commit verification of both source and target.
     try:
         if _before_replace_hook is not None:
@@ -527,12 +557,15 @@ def run_safe_write(
         _remove_quiet(tmp_stage)
         return _fail("ATOMIC_REPLACE_FAILED", state="NOT_WRITTEN", backup_name=backup_name)
 
-    # Step E: Post-replace first verification read, independent reread, and guarded rollback.
+    # Step E: Post-replace first verification read, independent reread, and identity-guarded rollback.
     if _after_replace_before_readback_hook is not None:
         _after_replace_before_readback_hook()
 
-    first_bytes, first_err = _read_checked_regular(target_path, reject_hardlinks=True)
-    if first_err is None and first_bytes == source_bytes:
+    first_bytes, first_id, first_err = _read_checked_regular_with_id(target_path, reject_hardlinks=True)
+    first_id_drift = (
+        published_identity is not None and first_id is not None and first_id != published_identity
+    )
+    if first_err is None and first_bytes == source_bytes and not first_id_drift:
         return {
             "schema": 1,
             "status": PASS,
@@ -545,14 +578,20 @@ def run_safe_write(
         }, exit_code_for(PASS)
 
     # First verification failed; perform an independent reread to classify ownership before rollback.
-    recheck_bytes, recheck_err = _read_checked_regular(target_path, reject_hardlinks=True)
+    recheck_bytes, recheck_id, recheck_err = _read_checked_regular_with_id(target_path, reject_hardlinks=True)
     if recheck_err is not None or recheck_bytes is None:
         return _fail(
             "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED",
             state="WRITTEN_UNVERIFIED",
             backup_name=backup_name,
         )
-    if recheck_bytes != source_bytes:
+    if published_identity is None or recheck_id is None:
+        return _fail(
+            "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED",
+            state="WRITTEN_UNVERIFIED",
+            backup_name=backup_name,
+        )
+    if recheck_id != published_identity or recheck_bytes != source_bytes:
         return _fail(
             "THIRD_PARTY_MODIFIED_CONFLICT",
             state="CONFLICT_PRESERVED",
@@ -591,7 +630,7 @@ def run_safe_write(
             state="WRITTEN_UNVERIFIED",
             backup_name=backup_name,
         )
-    pre_rb_bytes, pre_rb_read_err = _read_checked_regular(pre_rb_target, reject_hardlinks=True)
+    pre_rb_bytes, pre_rb_id, pre_rb_read_err = _read_checked_regular_with_id(pre_rb_target, reject_hardlinks=True)
     if pre_rb_read_err is not None or pre_rb_bytes is None:
         _remove_quiet(tmp_rb)
         return _fail(
@@ -599,7 +638,14 @@ def run_safe_write(
             state="WRITTEN_UNVERIFIED",
             backup_name=backup_name,
         )
-    if pre_rb_bytes != source_bytes:
+    if published_identity is None or pre_rb_id is None:
+        _remove_quiet(tmp_rb)
+        return _fail(
+            "ROLLBACK_FAILED_MANUAL_REQUIRED",
+            state="WRITTEN_UNVERIFIED",
+            backup_name=backup_name,
+        )
+    if pre_rb_id != published_identity or pre_rb_bytes != source_bytes:
         _remove_quiet(tmp_rb)
         return _fail(
             "THIRD_PARTY_MODIFIED_CONFLICT",

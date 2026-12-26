@@ -799,10 +799,104 @@ class SafeIOTests(unittest.TestCase):
         safe_io._fsync_hook = _fail_excl
         own_target = self.ext_dir / "own-fsync-fail.md"
         ok2, err2 = write_new_exclusive(own_target, b"new content", temp_prefix="own")
-        self.assertFalse(ok2)
+        self.assertEqual(ok2, False)
         self.assertEqual(err2, "STAGING_FSYNC_FAILED")
         self.assertFalse(own_target.exists())
         self.assertEqual([p.name for p in self.ext_dir.iterdir() if p.name.startswith(".tmp-own-")], [])
+
+    def test_p4a_fix1_same_bytes_inode_swap_and_unverifiable_identity(self) -> None:
+        orig_sha = sha256_bytes(self.original_bytes)
+        src_sha = sha256_bytes(self.source_bytes)
+        orig_read_bytes = Path.read_bytes
+
+        # 1a: Same-path, same-bytes third-party replacement (different st_ino) during rollback fsync
+        replaced = {"done": False}
+        failed_once = {"done": False}
+        swap_info: dict[str, int] = {}
+
+        def _fail_first_post_read(self_p: Path) -> bytes:
+            if replaced["done"] and not failed_once["done"] and self_p == self.target_path:
+                failed_once["done"] = True
+                raise OSError("transient post-replace read error")
+            return orig_read_bytes(self_p)
+
+        def _swap_same_bytes_during_rollback(stage: str) -> None:
+            if stage == "rollback":
+                swap_info["before"] = os.lstat(self.target_path).st_ino
+                alt = self.target_path.parent / "third-party-same-bytes.md"
+                alt.write_bytes(self.source_bytes)
+                os.replace(alt, self.target_path)
+                swap_info["after"] = os.lstat(self.target_path).st_ino
+
+        safe_io._after_replace_before_readback_hook = lambda: replaced.__setitem__("done", True)
+        safe_io._fsync_hook = _swap_same_bytes_during_rollback
+        with mock.patch.object(Path, "read_bytes", _fail_first_post_read):
+            p_sw, c_sw = run_safe_write(
+                str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+                expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+            )
+        self.assertIn("before", swap_info)
+        self.assertIn("after", swap_info)
+        self.assertNotEqual(swap_info["before"], swap_info["after"])
+        self.assertEqual(c_sw, 1)
+        self.assertEqual(p_sw["reason"], "THIRD_PARTY_MODIFIED_CONFLICT")
+        self.assertEqual(p_sw["state"], "CONFLICT_PRESERVED")
+        self.assertEqual(os.lstat(self.target_path).st_ino, swap_info["after"])
+        self.assertEqual(self.target_path.read_bytes(), self.source_bytes)
+        self.assertEqual((self.backup_dir / str(p_sw["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
+
+        # 1b: Unverifiable file identity (e.g. st_ino == 0) must NOT roll back
+        self.target_path.write_bytes(self.original_bytes)
+        replaced["done"] = False
+        failed_once["done"] = False
+        safe_io._fsync_hook = None
+        safe_io._after_replace_before_readback_hook = lambda: replaced.__setitem__("done", True)
+        with mock.patch.object(Path, "read_bytes", _fail_first_post_read), mock.patch.object(
+            safe_io, "_file_identity", return_value=None
+        ):
+            p_unv, c_unv = run_safe_write(
+                str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+                expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+            )
+        self.assertEqual(c_unv, 1)
+        self.assertEqual(p_unv["reason"], "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED")
+        self.assertEqual(p_unv["state"], "WRITTEN_UNVERIFIED")
+        self.assertEqual(self.target_path.read_bytes(), self.source_bytes)
+        self.assertEqual((self.backup_dir / str(p_unv["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
+
+        # 1c: Identity becomes unavailable right before rollback os.replace -> ROLLBACK_FAILED_MANUAL_REQUIRED
+        self.target_path.write_bytes(self.original_bytes)
+        replaced["done"] = False
+        failed_once["done"] = False
+        orig_file_id = safe_io._file_identity
+        drop_id = {"active": False}
+
+        def _drop_during_rollback(stage: str) -> None:
+            if stage == "rollback":
+                drop_id["active"] = True
+
+        def _maybe_none_id(st: os.stat_result) -> tuple[int, int] | None:
+            if drop_id["active"]:
+                return None
+            return orig_file_id(st)
+
+        safe_io._fsync_hook = _drop_during_rollback
+        safe_io._after_replace_before_readback_hook = lambda: replaced.__setitem__("done", True)
+        with mock.patch.object(Path, "read_bytes", _fail_first_post_read), mock.patch.object(
+            safe_io, "_file_identity", _maybe_none_id
+        ):
+            p_rb_unv, c_rb_unv = run_safe_write(
+                str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+                expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+            )
+        self.assertEqual(c_rb_unv, 1)
+        self.assertEqual(p_rb_unv["reason"], "ROLLBACK_FAILED_MANUAL_REQUIRED")
+        self.assertEqual(p_rb_unv["state"], "WRITTEN_UNVERIFIED")
+        self.assertEqual(self.target_path.read_bytes(), self.source_bytes)
+        self.assertEqual((self.backup_dir / str(p_rb_unv["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
 
 
 if __name__ == "__main__":
