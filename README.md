@@ -63,11 +63,11 @@
 ## 4. 关键边界与已知限制
 
 - **按需读取**：普通问答不加载知识库；任务启动首轮仅按需读取 3–5 份必要文件，不扫描全库。
-- **可选工具** 在包根目录使用 Python >= 3.12（仅标准库，零第三方依赖）：
+- **可选工具** 从**包含 `ops/` 的工具包根目录**使用 Python >= 3.12（仅标准库，零第三方依赖；以下 `<...>` 为占位符，含空格路径须加双引号）：
   - **初始化与 V2 布局升级（推荐新用户使用 `--layout v2`）**：
-    - `python -B -m ops init --target <已存在空目录> --layout v2`（默认 `--layout legacy` 保持兼容不变）
-    - `python -B -m ops refactor-tree --root <待迁移vault> --work-dir <库外工作目录> --target-backup <库外独立备份目录>`（默认 `--dry-run` 预演；`--apply` / `--verify` / `--rollback` 详见 [V2 升级与双端接续指南](docs/upgrade-v2.md)）
-  - **统一日常只读门禁（推荐）**：`python -B -m ops lint --root vault --gate`（支持 `--layout {auto,legacy,legacy-public,classic,v2}`、`--quiet`、`--baseline <历史基线.json>`、`--json-out <库外报告.json>`、`--run-id <唯一ID>`、`--today YYYY-MM-DD`；仅 `PASS` 退出码为 `0`、`WARN/UNKNOWN=1`、`FAIL/参数错=2`，详见 [同步与定时参考](docs/sync-and-schedule.md)）。
+    - `python -B -m ops init --target "<目标包目录>" --layout v2`（初始化的是**目标包目录**，共创建并核验 27 份文件，直接子项为 `vault/`、`skills/`、`SKILLS-INDEX.md`，其中 `05-System-系统/` 初始仅含 `Templates-模板/`；知识库根为 `"<目标包目录>/vault"`，技能核验入口为 `"<目标包目录>"`；默认 `--layout legacy` 保持兼容不变）
+    - `python -B -m ops refactor-tree --root "<待迁移vault>" --work-dir "<库外工作目录>" --target-backup "<库外独立备份目录>"`（默认 `--dry-run` 预演；`--apply` / `--verify` / `--rollback`、受限原件重预演与 `VERIFIED_COMPLETE` 判据详见 [V2 升级与双端接续指南](docs/upgrade-v2.md)）
+  - **统一日常只读门禁（推荐）**：`python -B -m ops lint --root "<目标包目录>/vault" --gate`（注意 `--root` 传 **vault** 而非包根；支持 `--layout {auto,legacy,legacy-public,classic,v2}`、`--quiet`、`--baseline "<历史基线.json>"`、`--json-out "<库外报告.json>"`、`--run-id "<本轮唯一ID>"`、`--today YYYY-MM-DD`；仅 `PASS` 退出码为 `0`、`WARN/UNKNOWN=1`、`FAIL/参数错=2`，直接调度与证据包装契约详见 [同步与定时参考](docs/sync-and-schedule.md)）。
   - **受控写入、档案与活跃区按需读取**：
     - `python -B -m ops safe-write --root <vault> --target <相对路径> --source <库外源文件> --backup-dir <库外备份目录>`（默认预检；`--apply` 需另传 `--expected-sha256` 与 `--expected-source-sha256`）
     - `python -B -m ops read-user --root <vault>`（默认仅返回 L1 标题地图；可加精确 `--section <L1标题>`、`--layout`、`--legacy-only`）

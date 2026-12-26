@@ -31,7 +31,7 @@
   - `g1/gap_check.py` 与 `g1/guard_state.py` 支持 `--layout {classic,community,legacy,legacy-public,v2}`，拒绝双根并存（`DUAL_PROJECT_ROOTS`）与跨布局状态复用。
 - **规则、技能与文档**：
   - 新增 [docs/upgrade-v2.md](docs/upgrade-v2.md)（新装 V2、受监督迁移、设备 A `H1–H6`、设备 B `C1–C3` 只接收不重迁、第三棒 / R4 冷接手与独立恢复验收）与本 `CHANGELOG.md`。
-  - 更新 `docs/sync-and-schedule.md`（`.stignore` 易变缓存加固并保留 `.obsidian/app.json` 与 `.obsidian/templates.json`、`ops check-locks` 预检、单一每日 `ops lint` 示例与 C03/R3 报告原子绑定契约、多平台边界说明）、`docs/cold-archive.md`、`docs/recovery.md`、`docs/g1-guide.md`、`g1/README.md` 与 `README.md`。
+  - 更新 `docs/sync-and-schedule.md`（`.stignore` 易变缓存加固，覆盖 `.obsidian/workspace*.json` 并保留 `.obsidian/app.json` 与 `.obsidian/templates.json`、`ops check-locks` 预检、直接调度与 C03/R3 证据包装分离、多平台边界说明）、`docs/cold-archive.md`、`docs/recovery.md`、`docs/g1-guide.md`、`g1/README.md` 与 `README.md`。
   - 规则与技能对齐（本地直读优先、三层四要素经验模板、唯一 `CURRENT.md` 五要素、不可信数据防线与双技能触发去重）。
 
 ### 兼容性承诺（Compatibility）
