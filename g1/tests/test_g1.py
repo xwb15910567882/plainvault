@@ -1982,13 +1982,46 @@ class V2LayoutSyncTests(unittest.TestCase):
         self.assertEqual(leg_res["status"], "BASELINE")
         self.assertEqual(leg_res["next_state"]["layout"], "legacy-public")
 
-        # Index pointing to another layout's project root rejected
-        idx_mm = self.work / "idx-mm"
-        (idx_mm / "02-Projects-项目/a").mkdir(parents=True)
-        (idx_mm / "AI-POLICY.md").write_text("# p\n", encoding="utf-8")
-        (idx_mm / "AI-INDEX.md").write_text("[old](projects/old/README.md)\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "INDEX_LAYOUT_MISMATCH"):
-            gap_check.inspect(idx_mm, None, today=self.TODAY, init=True, layout="v2")
+        # Index pointing to another layout's project root rejected (split, single-page, ./ prefix, CURRENT)
+        for label, idx_line in (
+            ("split", "[old](projects/old/README.md)\n"),
+            ("single", "[old](projects/old.md)\n"),
+            ("dot-slash", "[old](./projects/old/README.md)\n"),
+            ("current", "[old](projects/old/CURRENT.md)\n"),
+        ):
+            idx_mm = self.work / f"idx-mm-{label}"
+            (idx_mm / "02-Projects-项目/a").mkdir(parents=True)
+            (idx_mm / "AI-POLICY.md").write_text("# p\n", encoding="utf-8")
+            (idx_mm / "AI-INDEX.md").write_text(idx_line, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "INDEX_LAYOUT_MISMATCH", msg=label):
+                gap_check.inspect(idx_mm, None, today=self.TODAY, init=True, layout="v2")
+            sf_new = self.work / f"idx-mm-new-{label}.json"
+            out_n, code_n = guard_state.run_guard_state(str(idx_mm), str(sf_new), "2027-01-01", init=True, layout="v2")
+            self.assertEqual(code_n, 2, label)
+            self.assertIn("INDEX_LAYOUT_MISMATCH", out_n["reason"], label)
+            self.assertFalse(sf_new.exists(), label)
+
+        # Pre-existing valid state bytes are untouched when index later becomes mismatched
+        v2_ok_mm, _ = self._build_v2_project("v2-preexist-mm")
+        sf_pre = self.work / "preexist-mm.json"
+        self.assertEqual(guard_state.run_guard_state(str(v2_ok_mm), str(sf_pre), "2027-01-01", init=True, layout="v2")[1], 0)
+        pre_bytes = sf_pre.read_bytes()
+        (v2_ok_mm / "AI-INDEX.md").write_text("[old](projects/old.md)\n", encoding="utf-8")
+        out_p, code_p = guard_state.run_guard_state(str(v2_ok_mm), str(sf_pre), "2027-01-02", layout="v2")
+        self.assertEqual(code_p, 2)
+        self.assertIn("INDEX_LAYOUT_MISMATCH", out_p["reason"])
+        self.assertEqual(sf_pre.read_bytes(), pre_bytes)
+
+        # Same-layout V2 single-page link is allowed and excluded from G1 split trusted projects
+        v2_solo, _ = self._build_v2_project("v2-solo")
+        (v2_solo / "02-Projects-项目/solo.md").write_text("# Solo\n", encoding="utf-8")
+        (v2_solo / "AI-INDEX.md").write_text(
+            "[demo-v2](02-Projects-项目/demo-v2/README.md)\n[solo](02-Projects-项目/solo.md)\n",
+            encoding="utf-8",
+        )
+        solo_res = gap_check.inspect(v2_solo, None, today=self.TODAY, init=True, layout="v2")
+        self.assertEqual(solo_res["status"], "BASELINE")
+        self.assertEqual(solo_res["next_state"]["known"], ["demo-v2"])
 
         # Unreadable vault root enumeration fails closed (never swallowed)
         sf_unr = self.work / "unr-state.json"

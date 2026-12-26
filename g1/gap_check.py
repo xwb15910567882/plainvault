@@ -90,15 +90,35 @@ def _validate_vault_layout(v: Path, canon_layout: str, expected_folder: str, ind
     found_key = found[0].casefold() if os.name == "nt" else found[0]
     require(found_key == exp_key, f"LAYOUT_MISMATCH: 请求布局 {canon_layout} 需要 {expected_folder}，但检测到 {found[0]}")
 
-    for other_folder in _ALL_PROJECT_ROOTS:
-        o_key = other_folder.casefold() if os.name == "nt" else other_folder
-        if o_key == exp_key:
+    fence = ""
+    for raw_line in index_text.splitlines():
+        stripped = raw_line.strip()
+        if fence:
+            if re.fullmatch(re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*", stripped):
+                fence = ""
             continue
-        other_re = re.compile(PROJECT.format(folder=re.escape(other_folder)))
-        require(
-            not other_re.search(index_text),
-            f"INDEX_LAYOUT_MISMATCH: AI-INDEX.md 指向非当前布局目录 {other_folder}",
-        )
+        m_fence = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+        if m_fence:
+            marker, info = m_fence.group(1), m_fence.group(2)
+            if marker[0] != "`" or "`" not in info:
+                fence = marker
+                continue
+        for _label, a, b in LINK.findall(raw_line):
+            raw_t = (a or b).strip()
+            cleaned = raw_t.split("#", 1)[0].split("?", 1)[0].strip().replace("%20", " ")
+            if not cleaned or cleaned.startswith("#"):
+                continue
+            low_t = cleaned.casefold()
+            if low_t.startswith(("http:", "https:", "mailto:")):
+                continue
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            if "/" not in cleaned:
+                continue
+            seg0 = cleaned.split("/", 1)[0]
+            seg0_key = seg0.casefold() if os.name == "nt" else seg0
+            if seg0_key in targets and seg0_key != exp_key:
+                require(False, f"INDEX_LAYOUT_MISMATCH: AI-INDEX.md 指向非当前布局目录 {seg0}")
 
 
 def parse_iso_date(value: object) -> date:

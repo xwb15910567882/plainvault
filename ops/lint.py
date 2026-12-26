@@ -310,6 +310,23 @@ def _paths_collide(a: Path, b: Path) -> bool:
     return False
 
 
+def _matches_written(
+    target_path: Path,
+    written_bytes: bytes,
+    written_fid: tuple[int, int] | None,
+) -> bool:
+    try:
+        cur_st = os.lstat(target_path)
+    except OSError:
+        return False
+    if written_fid is None or _file_identity(cur_st) != written_fid:
+        return False
+    try:
+        return target_path.read_bytes() == written_bytes
+    except OSError:
+        return False
+
+
 def _conditional_rollback_file(
     target_path: Path,
     *,
@@ -318,27 +335,16 @@ def _conditional_rollback_file(
     prev_bytes: bytes | None,
     prev_sha: str | None,
 ) -> tuple[bool, bool, bool]:
-    """Roll back `target_path` ONLY if it still matches what we wrote.
+    """Roll back `target_path` ONLY if it still matches what we wrote before AND after staging.
 
     Returns `(previous_preserved, rolled_back, third_party_modified)`.
     """
-    try:
-        cur_st = os.lstat(target_path)
-    except FileNotFoundError:
-        return False, False, True
-    except OSError:
-        return False, False, True
-    cur_fid = _file_identity(cur_st)
-    if written_fid is None or cur_fid != written_fid:
-        return False, False, True
-    try:
-        cur_bytes = target_path.read_bytes()
-    except OSError:
-        return False, False, True
-    if cur_bytes != written_bytes:
+    if not _matches_written(target_path, written_bytes, written_fid):
         return False, False, True
 
     if prev_bytes is None:
+        if not _matches_written(target_path, written_bytes, written_fid):
+            return False, False, True
         try:
             target_path.unlink()
             return (not target_path.exists()), True, False
@@ -354,6 +360,10 @@ def _conditional_rollback_file(
         if tmp_rb.read_bytes() != prev_bytes:
             _unlink_quiet(tmp_rb)
             return False, False, False
+        # Re-verify target identity & bytes RIGHT BEFORE replacing so late third-party edits survive.
+        if not _matches_written(target_path, written_bytes, written_fid):
+            _unlink_quiet(tmp_rb)
+            return False, False, True
         os.replace(tmp_rb, target_path)
         rb_bytes = target_path.read_bytes()
         rb_sha = hashlib.sha256(rb_bytes).hexdigest().upper()
@@ -452,7 +462,7 @@ def verify_lint_report(
         return None, "REPORT_SCHEMA_INVALID"
     if type(data["schema_version"]) is not int or data["schema_version"] != LINT_SCHEMA_VERSION:
         return None, "REPORT_SCHEMA_VERSION_MISMATCH"
-    if data["helper_version"] != expected_helper_version:
+    if not isinstance(data["helper_version"], str) or data["helper_version"] != expected_helper_version:
         return None, "REPORT_HELPER_VERSION_DRIFT"
     if not isinstance(data["run_id"], str) or data["run_id"] != expected_run_id:
         return None, "REPORT_RUN_ID_MISMATCH"
@@ -479,6 +489,7 @@ def verify_lint_report(
         if (
             not isinstance(cid, str)
             or not cid
+            or not isinstance(cst, str)
             or cst not in _VALID_CHECK_STATUSES
             or not isinstance(creason, str)
             or not creason
@@ -502,7 +513,7 @@ def verify_lint_report(
             return None, "REPORT_COUNT_MISMATCH"
 
     exp_status = aggregate_status(checks)
-    if data["status"] != exp_status:
+    if not isinstance(data["status"], str) or data["status"] != exp_status:
         return None, "REPORT_STATUS_MISMATCH"
 
     id_tuple = tuple(ids)
@@ -513,9 +524,9 @@ def verify_lint_report(
 
     rep_layout = data["layout"]
     if exp_status in (PASS, WARN):
-        if rep_layout not in _VALID_REPORT_LAYOUTS:
+        if not isinstance(rep_layout, str) or rep_layout not in _VALID_REPORT_LAYOUTS:
             return None, "REPORT_LAYOUT_INVALID"
-    elif rep_layout is not None and rep_layout not in _VALID_REPORT_LAYOUTS:
+    elif rep_layout is not None and (not isinstance(rep_layout, str) or rep_layout not in _VALID_REPORT_LAYOUTS):
         return None, "REPORT_LAYOUT_INVALID"
 
     exp_code = lint_exit_code(exp_status)
@@ -629,9 +640,18 @@ def _publish_verified_report(
     return True, None, {"previous_preserved": False, "rolled_back": False, "third_party_modified": False}
 
 
-def _atomic_write_json(path: Path, data_obj: dict[str, object]) -> tuple[bool, str | None]:
+def _atomic_write_json(
+    path: Path,
+    data_obj: dict[str, object],
+) -> tuple[bool, str | None, bool, bytes, tuple[int, int] | None]:
+    """Atomically write JSON with fsync and readback verification.
+
+    Returns `(ok, err_code, replaced, written_bytes, written_fid)`.
+    """
     raw = (json.dumps(data_obj, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     tmp_path = path.parent / f".tmp-receipt-{uuid.uuid4().hex}.part"
+    replaced = False
+    written_fid: tuple[int, int] | None = None
     try:
         with tmp_path.open("xb") as handle:
             handle.write(raw)
@@ -639,14 +659,18 @@ def _atomic_write_json(path: Path, data_obj: dict[str, object]) -> tuple[bool, s
             os.fsync(handle.fileno())
         if tmp_path.read_bytes() != raw:
             _unlink_quiet(tmp_path)
-            return False, "RECEIPT_TEMP_READBACK_FAILED"
+            return False, "RECEIPT_TEMP_READBACK_FAILED", False, raw, None
+        written_fid = _file_identity(os.lstat(tmp_path))
         os.replace(tmp_path, path)
+        replaced = True
         if path.read_bytes() != raw:
-            return False, "RECEIPT_READBACK_FAILED"
-        return True, None
+            return False, "RECEIPT_POST_REPLACE_READBACK_FAILED", True, raw, written_fid
+        return True, None, True, raw, written_fid
     except OSError:
-        _unlink_quiet(tmp_path)
-        return False, "RECEIPT_WRITE_FAILED"
+        if not replaced:
+            _unlink_quiet(tmp_path)
+            return False, "RECEIPT_WRITE_FAILED", False, raw, None
+        return False, "RECEIPT_POST_REPLACE_READBACK_FAILED", True, raw, written_fid
 
 
 def _load_existing_receipt(receipt_path: Path) -> tuple[dict[str, object] | None, str | None]:
@@ -749,6 +773,30 @@ def promote_lint_report(
             "promoted": False,
             "previous_preserved": True,
         }, 1
+
+    prev_receipt_bytes: bytes | None = None
+    prev_receipt_sha: str | None = None
+    if receipt_path.exists():
+        pr_st, pr_err = _stat_meta(receipt_path)
+        if pr_err is not None or pr_st is None or not stat.S_ISREG(pr_st.st_mode) or pr_st.st_nlink != 1:
+            return {
+                "schema": 1,
+                "status": UNKNOWN,
+                "reason": "EXISTING_RECEIPT_INVALID",
+                "promoted": False,
+                "previous_preserved": True,
+            }, 1
+        try:
+            prev_receipt_bytes = receipt_path.read_bytes()
+            prev_receipt_sha = hashlib.sha256(prev_receipt_bytes).hexdigest().upper()
+        except OSError:
+            return {
+                "schema": 1,
+                "status": UNKNOWN,
+                "reason": "EXISTING_RECEIPT_INVALID",
+                "promoted": False,
+                "previous_preserved": True,
+            }, 1
 
     prev_active_bytes: bytes | None = None
     prev_active_sha: str | None = None
@@ -859,23 +907,55 @@ def promote_lint_report(
         "latest": entry,
         "last_pass": entry if rb["status"] == PASS else prev_last_pass,
     }
-    r_ok, r_err = _atomic_write_json(receipt_path, receipt)
+    r_ok, r_err, rec_replaced, rec_raw, rec_fid = _atomic_write_json(receipt_path, receipt)
     if not r_ok:
-        prev_pres, rolled, tp_mod = _conditional_rollback_file(
+        rec_tp = False
+        if rec_replaced:
+            _rec_pres, _rec_rb, rec_tp = _conditional_rollback_file(
+                receipt_path,
+                written_bytes=rec_raw,
+                written_fid=rec_fid,
+                prev_bytes=prev_receipt_bytes,
+                prev_sha=prev_receipt_sha,
+            )
+        _act_pres, _act_rb, act_tp = _conditional_rollback_file(
             active_report_path,
             written_bytes=raw,
             written_fid=written_fid,
             prev_bytes=prev_active_bytes,
             prev_sha=prev_active_sha,
         )
+        # Verify BOTH files on disk match prior paired state before claiming previous_preserved=True.
+        pair_preserved = False
+        try:
+            if prev_active_bytes is None and prev_receipt_bytes is None:
+                pair_preserved = (not active_report_path.exists()) and (not receipt_path.exists())
+            elif prev_active_bytes is not None and prev_receipt_bytes is not None:
+                cur_a = active_report_path.read_bytes()
+                cur_r = receipt_path.read_bytes()
+                if cur_a == prev_active_bytes and cur_r == prev_receipt_bytes:
+                    a_obj = json.loads(cur_a.decode("utf-8"))
+                    r_obj = json.loads(cur_r.decode("utf-8"))
+                    pair_preserved = (
+                        isinstance(a_obj, dict)
+                        and isinstance(r_obj, dict)
+                        and r_obj.get("runId") == a_obj.get("run_id")
+                        and r_obj.get("report_sha256") == a_obj.get("report_sha256")
+                    )
+            else:
+                a_ok = (active_report_path.read_bytes() == prev_active_bytes) if prev_active_bytes is not None else (not active_report_path.exists())
+                r_ok_prev = (receipt_path.read_bytes() == prev_receipt_bytes) if prev_receipt_bytes is not None else (not receipt_path.exists())
+                pair_preserved = a_ok and r_ok_prev
+        except (OSError, ValueError, UnicodeDecodeError):
+            pair_preserved = False
         return {
             "schema": 1,
             "status": UNKNOWN,
             "reason": r_err or "RECEIPT_WRITE_FAILED",
             "promoted": False,
-            "previous_preserved": prev_pres,
-            "rolled_back": rolled,
-            "third_party_modified": tp_mod,
+            "previous_preserved": pair_preserved,
+            "rolled_back": pair_preserved,
+            "third_party_modified": bool(act_tp or rec_tp),
         }, 1
     return receipt, lint_exit_code(str(rb["status"]))
 
@@ -1440,14 +1520,18 @@ def _iter_visible_temp_card_lines(text: str):
             yield line_no, [item.strip() for item in raw_line[2:].split("｜")]
 
 
+_TEMP_CARD_RECEIPT_ROOT_FILES = frozenset({"decisions.md", "temp-card-receipts.md"})
+_TEMP_CARD_RECEIPT_DIRS = frozenset({"receipts", "回执"})
+
+
 def _is_allowed_temp_card_receipt_path(r_rel: str) -> bool:
+    """Allow ONLY fixed authorized receipt files or dedicated receipt subdirs (never keyword matching)."""
     if not _is_safe_project_rel_md(r_rel):
         return False
-    base = r_rel.rsplit("/", 1)[-1]
-    low = base.casefold()
-    if low == "decisions.md":
-        return True
-    return "receipt" in low or "回执" in base
+    parts = r_rel.split("/")
+    if len(parts) == 1:
+        return parts[0].casefold() in _TEMP_CARD_RECEIPT_ROOT_FILES
+    return parts[0].casefold() in _TEMP_CARD_RECEIPT_DIRS
 
 
 def _check_temp_cards(
@@ -1563,7 +1647,12 @@ def _check_temp_cards(
                     continue
                 old_cf = old_rel.replace("\\", "/").casefold()
                 new_cf = new_rel.replace("\\", "/").casefold()
-                if old_cf in declared_receipt_keys or new_cf in declared_receipt_keys:
+                if (
+                    old_cf in declared_receipt_keys
+                    or new_cf in declared_receipt_keys
+                    or _is_allowed_temp_card_receipt_path(old_rel)
+                    or _is_allowed_temp_card_receipt_path(new_rel)
+                ):
                     invalid_count += 1
                     bad_keys.add(old_cf)
                     issues.append({"project": proj_id, "reason": "RECEIPT_CARD_ROLE_CONFLICT"})

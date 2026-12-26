@@ -423,7 +423,8 @@ class LintTests(unittest.TestCase):
         self.assertEqual(_check(rp_13, "temp_cards.due")["status"], FAIL)
 
         # 29/30/31 days + delivered suppression + failed still warns + zero card body reads
-        (pdir / "README.md").write_text("- 临时卡回执｜receipt.md\n", encoding="utf-8")
+        (pdir / "receipts").mkdir(exist_ok=True)
+        (pdir / "README.md").write_text("- 临时卡回执｜receipts/receipt.md\n", encoding="utf-8")
         orig_read = lint_mod.read_restricted_bytes
         reads: list[str] = []
 
@@ -439,7 +440,7 @@ class LintTests(unittest.TestCase):
             (31, "- 临时卡通知｜已失败｜old-card.md\n", WARN, 1),
         ):
             dt_s = (datetime(2026, 12, 26).date() - timedelta(days=days)).isoformat()
-            (pdir / "receipt.md").write_text(
+            (pdir / "receipts/receipt.md").write_text(
                 f"- 临时卡接替｜接替日｜{dt_s}｜old-card.md｜new-card.md\n" + notice_line,
                 encoding="utf-8",
             )
@@ -453,7 +454,7 @@ class LintTests(unittest.TestCase):
             self.assertFalse(any("old-card.md" in r or "new-card.md" in r for r in reads), reads)
 
         # Cycle & reversed date -> FAIL
-        (pdir / "receipt.md").write_text(
+        (pdir / "receipts/receipt.md").write_text(
             "- 临时卡接替｜接替日｜2026-11-01｜old-card.md｜new-card.md\n"
             "- 临时卡接替｜接替日｜2026-10-01｜new-card.md｜old-card.md\n",
             encoding="utf-8",
@@ -670,15 +671,16 @@ class LintTests(unittest.TestCase):
 
         # Temp-card receipt bypass in BOTH declaration orders + plain prose receipt
         pdir = v / "02-Projects-项目/alpha"
+        (pdir / "receipts").mkdir(exist_ok=True)
         (pdir / "old-card.md").write_text("OLD_CARD_SECRET\n", encoding="utf-8")
         (pdir / "new-card.md").write_text("NEW_CARD_SECRET\n", encoding="utf-8")
-        (pdir / "receipt.md").write_text(
+        (pdir / "receipts/receipt.md").write_text(
             "- 临时卡接替｜接替日｜2026-11-01｜old-card.md｜new-card.md\n",
             encoding="utf-8",
         )
         for decl in (
-            "- 临时卡回执｜receipt.md\n- 临时卡回执｜old-card.md\n",
-            "- 临时卡回执｜old-card.md\n- 临时卡回执｜receipt.md\n",
+            "- 临时卡回执｜receipts/receipt.md\n- 临时卡回执｜old-card.md\n",
+            "- 临时卡回执｜old-card.md\n- 临时卡回执｜receipts/receipt.md\n",
         ):
             (pdir / "README.md").write_text(decl, encoding="utf-8")
             opened_targets.clear()
@@ -689,8 +691,8 @@ class LintTests(unittest.TestCase):
             self.assertFalse(any("old-card.md" in t for t in opened_targets), opened_targets)
 
         # Plain prose receipt with zero temp-card records -> FAIL EMPTY_OR_UNRECOGNIZED_RECEIPT
-        (pdir / "README.md").write_text("- 临时卡回执｜receipt.md\n", encoding="utf-8")
-        (pdir / "receipt.md").write_text("# 普通笔记\n无任何接替行。\n", encoding="utf-8")
+        (pdir / "README.md").write_text("- 临时卡回执｜receipts/receipt.md\n", encoding="utf-8")
+        (pdir / "receipts/receipt.md").write_text("# 普通笔记\n无任何接替行。\n", encoding="utf-8")
         rp_empty, cp_empty = run_lint(str(v), today_str="2026-12-26")
         self.assertEqual(cp_empty, 2)
         tc_emp = _check(rp_empty, "temp_cards.due")
@@ -716,7 +718,11 @@ class LintTests(unittest.TestCase):
 
         # Receipt write failure rolls back active_p to p3-old
         r_new, _ = run_lint(str(v), json_out=str(s_new), run_id="p3-new", today_str="2026-12-26")
-        with mock.patch.object(lint_mod, "_atomic_write_json", return_value=(False, "INJECTED_RECEIPT_FAIL")):
+        with mock.patch.object(
+            lint_mod,
+            "_atomic_write_json",
+            return_value=(False, "INJECTED_RECEIPT_FAIL", False, b"", None),
+        ):
             p_rf, c_rf = promote_lint_report(
                 s_new, active_p, rec_p,
                 expected_run_id="p3-new", expected_exit_code=0,
@@ -898,6 +904,174 @@ class LintTests(unittest.TestCase):
             self.assertEqual(cp_c, 1, (cname, rp_c))
             self.assertEqual(_check(rp_c, "inbox.candidates")["reason"], exp_reason, cname)
             fp.unlink()
+
+    def test_p3_review2_items_2_3_4_counterexamples(self) -> None:
+        import builtins
+
+        v = self.work / "r3-fix2-v2"
+        _build_v2_vault(v)
+        pdir = v / "02-Projects-项目/alpha"
+        (pdir / "receipts").mkdir(parents=True)
+        (pdir / "old-receipt.md").write_text("OLD_RECEIPT_KEYWORD_CARD_SECRET\n", encoding="utf-8")
+        (pdir / "new-receipt.md").write_text("NEW_RECEIPT_KEYWORD_CARD_SECRET\n", encoding="utf-8")
+        (pdir / "receipts/receipt.md").write_text(
+            "- 临时卡接替｜接替日｜2026-12-25｜old-receipt.md｜new-receipt.md\n",
+            encoding="utf-8",
+        )
+
+        # Item 2: keyword-bearing cards MUST NOT be opened in ANY declaration order
+        opened: list[str] = []
+        orig_rb = Path.read_bytes
+        orig_open = builtins.open
+
+        def _spy_rb(self_p: Path) -> bytes:
+            opened.append(str(self_p))
+            return orig_rb(self_p)
+
+        def _spy_op(file, *args, **kwargs):
+            opened.append(str(file))
+            return orig_open(file, *args, **kwargs)
+
+        for decl in (
+            "- 临时卡回执｜receipts/receipt.md\n- 临时卡回执｜old-receipt.md\n",
+            "- 临时卡回执｜old-receipt.md\n- 临时卡回执｜receipts/receipt.md\n",
+            "- 临时卡回执｜receipts/receipt.md\n- 临时卡回执｜new-receipt.md\n",
+            "- 临时卡回执｜new-receipt.md\n- 临时卡回执｜receipts/receipt.md\n",
+        ):
+            (pdir / "README.md").write_text(decl, encoding="utf-8")
+            opened.clear()
+            with mock.patch.object(Path, "read_bytes", _spy_rb), mock.patch.object(builtins, "open", _spy_op):
+                rp, cp = run_lint(str(v), today_str="2026-12-26")
+            self.assertEqual(cp, 2, decl)
+            self.assertEqual(_check(rp, "temp_cards.due")["status"], FAIL, decl)
+            self.assertFalse(
+                any("old-receipt.md" in t or "new-receipt.md" in t for t in opened),
+                (decl, opened),
+            )
+
+        # Reverse direction: card pointing into dedicated receipts/ dir fails RECEIPT_CARD_ROLE_CONFLICT
+        (pdir / "receipts/r1.md").write_text(
+            "- 临时卡接替｜接替日｜2026-12-25｜receipts/r2.md｜new-receipt.md\n",
+            encoding="utf-8",
+        )
+        (pdir / "receipts/r2.md").write_text("dummy\n", encoding="utf-8")
+        (pdir / "README.md").write_text("- 临时卡回执｜receipts/r1.md\n", encoding="utf-8")
+        rp_rc, cp_rc = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp_rc, 2)
+        tc_rc = _check(rp_rc, "temp_cards.due")
+        self.assertTrue(any(it["reason"] == "RECEIPT_CARD_ROLE_CONFLICT" for it in tc_rc["issues"]))  # type: ignore[index]
+
+        # Valid control under dedicated receipts/ dir passes with ZERO card body opens
+        (pdir / "README.md").write_text("- 临时卡回执｜receipts/receipt.md\n", encoding="utf-8")
+        opened.clear()
+        with mock.patch.object(Path, "read_bytes", _spy_rb), mock.patch.object(builtins, "open", _spy_op):
+            rp_ok, cp_ok = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp_ok, 0, rp_ok)
+        self.assertFalse(any("old-receipt.md" in t or "new-receipt.md" in t for t in opened), opened)
+        (pdir / "README.md").write_text("# Alpha\n[CURRENT](CURRENT.md)\n", encoding="utf-8")
+
+        # Item 3a: post-replace receipt readback OSError rolls back BOTH active report and receipt
+        p_dir = self.work / "prom-r2"
+        p_dir.mkdir()
+        s_old = p_dir / "s-old.json"
+        s_new = p_dir / "s-new.json"
+        act_p = p_dir / "active.json"
+        rec_p = p_dir / "receipt.json"
+        t0 = datetime.now(timezone.utc) - timedelta(seconds=2)
+        r_old, c_old = run_lint(str(v), json_out=str(s_old), run_id="r2-old", today_str="2026-12-26")
+        self.assertEqual(c_old, 0)
+        t1 = datetime.now(timezone.utc) + timedelta(seconds=2)
+        rec_old, pc_old = promote_lint_report(
+            s_old, act_p, rec_p, expected_run_id="r2-old", expected_exit_code=0, started_at=t0, completed_at=t1
+        )
+        self.assertEqual(pc_old, 0)
+        old_act_bytes = act_p.read_bytes()
+        old_rec_bytes = rec_p.read_bytes()
+
+        r_new, _ = run_lint(str(v), json_out=str(s_new), run_id="r2-new", today_str="2026-12-26")
+        orig_replace = os.replace
+        armed = {"rec_replaced": False, "failed_once": False}
+
+        def _wrap_replace(src, dst):
+            res = orig_replace(src, dst)
+            if Path(dst) == rec_p and not armed["failed_once"]:
+                armed["rec_replaced"] = True
+            return res
+
+        def _fail_rec_rb(self_p: Path) -> bytes:
+            if self_p == rec_p and armed["rec_replaced"] and not armed["failed_once"]:
+                armed["failed_once"] = True
+                raise OSError("post-replace receipt readback failed")
+            return orig_rb(self_p)
+
+        with mock.patch.object(os, "replace", side_effect=_wrap_replace), mock.patch.object(Path, "read_bytes", _fail_rec_rb):
+            p_pr, c_pr = promote_lint_report(
+                s_new, act_p, rec_p,
+                expected_run_id="r2-new", expected_exit_code=0,
+                started_at=t0, completed_at=datetime.now(timezone.utc) + timedelta(seconds=2),
+            )
+        self.assertEqual(c_pr, 1)
+        self.assertFalse(p_pr["promoted"])
+        self.assertTrue(p_pr["previous_preserved"])
+        self.assertEqual(act_p.read_bytes(), old_act_bytes)
+        self.assertEqual(rec_p.read_bytes(), old_rec_bytes)
+        self.assertEqual(list(p_dir.glob(".tmp-*")), [])
+
+        # Item 3b: late third-party modification during rollback fsync MUST NOT be overwritten
+        orig_fsync = os.fsync
+        tp_bytes = b'{"late_third_party":true}\n'
+        tp_state = {"done": False}
+
+        def _inject_late_tp(fd: int) -> None:
+            orig_fsync(fd)
+            if not tp_state["done"] and list(p_dir.glob(".tmp-rollback-*.part")):
+                tp_state["done"] = True
+                act_p.write_bytes(tp_bytes)
+
+        with mock.patch.object(
+            lint_mod,
+            "_atomic_write_json",
+            return_value=(False, "INJECTED_PRE_REPLACE_FAIL", False, b"", None),
+        ), mock.patch.object(os, "fsync", side_effect=_inject_late_tp):
+            p_ltp, c_ltp = promote_lint_report(
+                s_new, act_p, rec_p,
+                expected_run_id="r2-new", expected_exit_code=0,
+                started_at=t0, completed_at=datetime.now(timezone.utc) + timedelta(seconds=2),
+            )
+        self.assertEqual(c_ltp, 1)
+        self.assertFalse(p_ltp["promoted"])
+        self.assertFalse(p_ltp["rolled_back"])
+        self.assertFalse(p_ltp["previous_preserved"])
+        self.assertTrue(p_ltp["third_party_modified"])
+        self.assertEqual(act_p.read_bytes(), tp_bytes)
+        self.assertEqual(list(p_dir.glob(".tmp-*")), [])
+        # Restore active report to r2-old for Item 4 promotion-reject assertions
+        act_p.write_bytes(old_act_bytes)
+
+        # Item 4: unhashable list/dict for layout and checks[0].status NEVER raise TypeError
+        bad_variants = [
+            ("layout-list", lambda o: o.update({"layout": ["v2"]}), "REPORT_LAYOUT_INVALID"),
+            ("layout-dict", lambda o: o.update({"layout": {"k": "v"}}), "REPORT_LAYOUT_INVALID"),
+            ("status-list", lambda o: o["checks"][0].update({"status": ["PASS"]}), "REPORT_CHECKS_INVALID"),
+            ("status-dict", lambda o: o["checks"][0].update({"status": {"s": "PASS"}}), "REPORT_CHECKS_INVALID"),
+        ]
+        for label, mut, exp_err in bad_variants:
+            obj = json.loads(s_old.read_text(encoding="utf-8"))
+            mut(obj)
+            obj["report_sha256"] = compute_report_sha256(obj)
+            bp = p_dir / f"bad-{label}.json"
+            bp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            _vo, verr = verify_lint_report(bp, expected_run_id="r2-old", expected_exit_code=0)
+            self.assertEqual(verr, exp_err, label)
+            pr_b, pc_b = promote_lint_report(
+                bp, act_p, rec_p,
+                expected_run_id="r2-item4-" + label, expected_exit_code=0,
+                started_at=t0, completed_at=datetime.now(timezone.utc) + timedelta(seconds=2),
+            )
+            self.assertEqual(pc_b, 1, label)
+            self.assertFalse(pr_b["promoted"], label)
+            self.assertEqual(act_p.read_bytes(), old_act_bytes, label)
+            self.assertEqual(rec_p.read_bytes(), old_rec_bytes, label)
 
 
 if __name__ == "__main__":
