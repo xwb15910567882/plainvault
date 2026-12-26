@@ -556,11 +556,12 @@ class LintTests(unittest.TestCase):
 
         tampered = self.work / "tampered.json"
         tampered_obj = json.loads(staged1.read_text(encoding="utf-8"))
+        tampered_obj["run_id"] = "run-001-tamp"
         tampered_obj["warn_count"] = 99
         tampered.write_text(json.dumps(tampered_obj), encoding="utf-8")
         p_tamp, c_tamp = promote_lint_report(
             tampered, active, receipt_p,
-            expected_run_id="run-001", expected_exit_code=0,
+            expected_run_id="run-001-tamp", expected_exit_code=0,
             started_at=t0, completed_at=t1, previous_receipt=rec1,
         )
         self.assertEqual(c_tamp, 1)
@@ -585,6 +586,318 @@ class LintTests(unittest.TestCase):
         self.assertEqual(rec2["latest"]["report_sha256"], r2["report_sha256"])  # type: ignore[index]
         self.assertEqual(rec2["last_pass"]["run_id"], "run-001")  # type: ignore[index]
         self.assertEqual(compute_report_sha256(r2), r2["report_sha256"])
+
+    def test_p3_review_items_1_to_8_counterexamples(self) -> None:
+        import builtins
+
+        # --- §3.1: Root/output isolation & conflict prevention ---
+        idx_miss = self.work / "no-index-vault"
+        (idx_miss / "projects").mkdir(parents=True)
+        precious = idx_miss / "precious.md"
+        precious_bytes = b"KEEP_PRECIOUS_BYTES_12345\n"
+        precious.write_bytes(precious_bytes)
+        rp_in, cp_in = run_lint(str(idx_miss), json_out=str(precious), run_id="r1-in")
+        self.assertEqual(cp_in, 2)
+        self.assertEqual(rp_in["reason"], "UNSAFE_OUTPUT_PATH")
+        self.assertEqual(precious.read_bytes(), precious_bytes)
+
+        # Missing index WITH legal external json_out still writes early-stop FAIL report
+        ext_fail_out = self.work / "ext-early-fail.json"
+        rp_ef, cp_ef = run_lint(str(idx_miss), json_out=str(ext_fail_out), run_id="r1-ext")
+        self.assertEqual(cp_ef, 2)
+        self.assertEqual(rp_ef["status"], FAIL)
+        self.assertTrue(ext_fail_out.exists())
+        _vef, ef_err = verify_lint_report(ext_fail_out, expected_run_id="r1-ext", expected_exit_code=2)
+        self.assertIsNone(ef_err, ef_err)
+
+        # Invalid root writes NO report
+        bad_root_out = self.work / "bad-root-out.json"
+        rp_br, cp_br = run_lint(str(self.work / "does-not-exist"), json_out=str(bad_root_out), run_id="r1-br")
+        self.assertEqual(cp_br, 2)
+        self.assertFalse(bad_root_out.exists())
+
+        # Mixed root with in-vault output does NOT overwrite precious.md
+        mixed = self.work / "mixed-vault"
+        (mixed / "projects").mkdir(parents=True)
+        (mixed / "02-Projects-项目").mkdir(parents=True)
+        m_prec = mixed / "precious.md"
+        m_prec.write_bytes(precious_bytes)
+        rp_mx, cp_mx = run_lint(str(mixed), json_out=str(m_prec), run_id="r1-mx")
+        self.assertEqual(cp_mx, 2)
+        self.assertEqual(m_prec.read_bytes(), precious_bytes)
+
+        # Same external file passed as both baseline and json_out MUST be rejected intact
+        v = self.work / "r3-v2"
+        _build_v2_vault(v)
+        same_bl = self.work / "same-bl.json"
+        same_bl_bytes = json.dumps({"entries": []}, ensure_ascii=False).encode("utf-8")
+        same_bl.write_bytes(same_bl_bytes)
+        rp_same, cp_same = run_lint(str(v), baseline_path=str(same_bl), json_out=str(same_bl), run_id="r1-same")
+        self.assertEqual(cp_same, 2)
+        self.assertEqual(rp_same["reason"], "BASELINE_OUTPUT_CONFLICT")
+        self.assertEqual(same_bl.read_bytes(), same_bl_bytes)
+
+        # promote_lint_report rejects path collisions
+        coll_p = self.work / "coll.json"
+        t0 = datetime.now(timezone.utc) - timedelta(seconds=1)
+        t1 = datetime.now(timezone.utc) + timedelta(seconds=1)
+        p_col, c_col = promote_lint_report(
+            coll_p, coll_p, self.work / "rec-col.json",
+            expected_run_id="r1-col", expected_exit_code=0, started_at=t0, completed_at=t1,
+        )
+        self.assertEqual(c_col, 2)
+        self.assertEqual(p_col["reason"], "PROMOTE_PATH_CONFLICT")
+
+        # --- §3.2: Zero body read bypass prevention (real open / read_bytes interception) ---
+        opened_targets: list[str] = []
+        orig_read_bytes = Path.read_bytes
+        orig_open = builtins.open
+
+        def _spy_read_bytes(self_p: Path) -> bytes:
+            opened_targets.append(str(self_p))
+            return orig_read_bytes(self_p)
+
+        def _spy_open(file, *args, **kwargs):
+            opened_targets.append(str(file))
+            return orig_open(file, *args, **kwargs)
+
+        user_md = v / "01-Profile-个人档案/USER.md"
+        with mock.patch.object(Path, "read_bytes", _spy_read_bytes), mock.patch.object(builtins, "open", _spy_open):
+            rp_bu, cp_bu = run_lint(str(v), baseline_path=str(user_md), today_str="2026-12-26")
+        self.assertEqual(cp_bu, 2)
+        self.assertEqual(_check(rp_bu, "projects.links")["reason"], "UNSAFE_BASELINE_PATH")
+        self.assertFalse(any("USER.md" in t for t in opened_targets), opened_targets)
+
+        # Temp-card receipt bypass in BOTH declaration orders + plain prose receipt
+        pdir = v / "02-Projects-项目/alpha"
+        (pdir / "old-card.md").write_text("OLD_CARD_SECRET\n", encoding="utf-8")
+        (pdir / "new-card.md").write_text("NEW_CARD_SECRET\n", encoding="utf-8")
+        (pdir / "receipt.md").write_text(
+            "- 临时卡接替｜接替日｜2026-11-01｜old-card.md｜new-card.md\n",
+            encoding="utf-8",
+        )
+        for decl in (
+            "- 临时卡回执｜receipt.md\n- 临时卡回执｜old-card.md\n",
+            "- 临时卡回执｜old-card.md\n- 临时卡回执｜receipt.md\n",
+        ):
+            (pdir / "README.md").write_text(decl, encoding="utf-8")
+            opened_targets.clear()
+            with mock.patch.object(Path, "read_bytes", _spy_read_bytes), mock.patch.object(builtins, "open", _spy_open):
+                rp_tc, cp_tc = run_lint(str(v), today_str="2026-12-26")
+            self.assertEqual(cp_tc, 2, decl)
+            self.assertEqual(_check(rp_tc, "temp_cards.due")["status"], FAIL, decl)
+            self.assertFalse(any("old-card.md" in t for t in opened_targets), opened_targets)
+
+        # Plain prose receipt with zero temp-card records -> FAIL EMPTY_OR_UNRECOGNIZED_RECEIPT
+        (pdir / "README.md").write_text("- 临时卡回执｜receipt.md\n", encoding="utf-8")
+        (pdir / "receipt.md").write_text("# 普通笔记\n无任何接替行。\n", encoding="utf-8")
+        rp_empty, cp_empty = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp_empty, 2)
+        tc_emp = _check(rp_empty, "temp_cards.due")
+        self.assertEqual(tc_emp["status"], FAIL)
+        self.assertTrue(any(it["reason"] == "EMPTY_OR_UNRECOGNIZED_RECEIPT" for it in tc_emp["issues"]))  # type: ignore[index]
+        (pdir / "README.md").write_text("# Alpha\n[CURRENT](CURRENT.md)\n", encoding="utf-8")
+
+        # --- §3.3: Promotion rollback, third-party protection, and on-disk last_pass ---
+        s_old = self.work / "p3-old.json"
+        s_new = self.work / "p3-new.json"
+        s_warn = self.work / "p3-warn.json"
+        active_p = self.work / "p3-active.json"
+        rec_p = self.work / "p3-receipt.json"
+        tw0 = datetime.now(timezone.utc) - timedelta(seconds=2)
+        r_old, c_old = run_lint(str(v), json_out=str(s_old), run_id="p3-old", today_str="2026-12-26")
+        self.assertEqual(c_old, 0)
+        tw1 = datetime.now(timezone.utc) + timedelta(seconds=2)
+        rec_old, pc_old = promote_lint_report(
+            s_old, active_p, rec_p, expected_run_id="p3-old", expected_exit_code=0, started_at=tw0, completed_at=tw1
+        )
+        self.assertEqual(pc_old, 0)
+        old_active_bytes = active_p.read_bytes()
+
+        # Receipt write failure rolls back active_p to p3-old
+        r_new, _ = run_lint(str(v), json_out=str(s_new), run_id="p3-new", today_str="2026-12-26")
+        with mock.patch.object(lint_mod, "_atomic_write_json", return_value=(False, "INJECTED_RECEIPT_FAIL")):
+            p_rf, c_rf = promote_lint_report(
+                s_new, active_p, rec_p,
+                expected_run_id="p3-new", expected_exit_code=0,
+                started_at=tw0, completed_at=datetime.now(timezone.utc) + timedelta(seconds=2),
+            )
+        self.assertEqual(c_rf, 1)
+        self.assertFalse(p_rf["promoted"])
+        self.assertTrue(p_rf["previous_preserved"])
+        self.assertEqual(active_p.read_bytes(), old_active_bytes)
+        self.assertEqual(json.loads(rec_p.read_text(encoding="utf-8"))["runId"], "p3-old")
+
+        # Duplicate run_id rejected
+        p_dup, c_dup = promote_lint_report(
+            s_old, active_p, rec_p, expected_run_id="p3-old", expected_exit_code=0, started_at=tw0, completed_at=tw1
+        )
+        self.assertEqual(c_dup, 2)
+        self.assertEqual(p_dup["reason"], "DUPLICATE_RUN_ID")
+
+        # Third-party modification during rollback MUST NOT be overwritten
+        orig_ver = lint_mod.verify_lint_report
+        ver_calls = {"n": 0}
+
+        def _tp_edit_on_second(path: Path, **kwargs):
+            ver_calls["n"] += 1
+            if ver_calls["n"] == 2:
+                path.write_bytes(b'{"third_party":true}\n')
+                return None, "SIMULATED_VERIFY_FAIL"
+            return orig_ver(path, **kwargs)
+
+        with mock.patch.object(lint_mod, "verify_lint_report", side_effect=_tp_edit_on_second):
+            p_tp, c_tp = promote_lint_report(
+                s_new, active_p, rec_p,
+                expected_run_id="p3-new", expected_exit_code=0,
+                started_at=tw0, completed_at=datetime.now(timezone.utc) + timedelta(seconds=2),
+            )
+        self.assertEqual(c_tp, 1)
+        self.assertFalse(p_tp["previous_preserved"])
+        self.assertTrue(p_tp["third_party_modified"])
+        self.assertEqual(active_p.read_bytes(), b'{"third_party":true}\n')
+        # Restore active_p to p3-old for subsequent WARN test
+        active_p.write_bytes(old_active_bytes)
+
+        # WARN run WITHOUT passing previous_receipt preserves on-disk last_pass (p3-old)
+        (v / "01-Profile-个人档案/USER.md").unlink()
+        tw_w0 = datetime.now(timezone.utc) - timedelta(seconds=1)
+        r_warn, c_warn = run_lint(str(v), json_out=str(s_warn), run_id="p3-warn", today_str="2026-12-26")
+        self.assertEqual(c_warn, 1)
+        rec_w, pc_w = promote_lint_report(
+            s_warn, active_p, rec_p,
+            expected_run_id="p3-warn", expected_exit_code=1,
+            started_at=tw_w0, completed_at=datetime.now(timezone.utc) + timedelta(seconds=2),
+            previous_receipt=None,
+        )
+        self.assertEqual(pc_w, 1)
+        self.assertEqual(rec_w["latest"]["run_id"], "p3-warn")  # type: ignore[index]
+        self.assertEqual(rec_w["last_pass"]["run_id"], "p3-old")  # type: ignore[index]
+        (v / "01-Profile-个人档案/USER.md").write_text("ok\n", encoding="utf-8")
+
+        # --- §3.4: Strict report structure & completeness verification ---
+        def _write_tampered(name: str, mutate_fn) -> Path:
+            obj = json.loads(s_old.read_text(encoding="utf-8"))
+            mutate_fn(obj)
+            obj["report_sha256"] = compute_report_sha256(obj)
+            tp = self.work / f"tamp-{name}.json"
+            tp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            return tp
+
+        bad_bogus = _write_tampered("bogus", lambda o: o.update({
+            "checks": [{"id": "bogus", "status": PASS, "reason": "OK", "counts": {}}],
+            "warn_count": 0, "fail_count": 0, "unknown_count": 0, "not_configured_count": 0,
+            "status": PASS, "exit_code": 0,
+        }))
+        self.assertEqual(verify_lint_report(bad_bogus, expected_run_id="p3-old", expected_exit_code=0)[1], "REPORT_CHECKS_UNKNOWN_ID")
+
+        bad_missing = _write_tampered("missing", lambda o: o.update({
+            "checks": [c for c in o["checks"] if c["id"] != "temp_cards.due"],
+            "not_configured_count": sum(1 for c in o["checks"] if c["id"] != "temp_cards.due" and c["status"] == NOT_CONFIGURED),
+        }))
+        self.assertEqual(verify_lint_report(bad_missing, expected_run_id="p3-old", expected_exit_code=0)[1], "REPORT_CHECKS_INCOMPLETE_OR_UNKNOWN")
+
+        bad_order = _write_tampered("order", lambda o: o.update({"checks": list(reversed(o["checks"]))}))
+        self.assertEqual(verify_lint_report(bad_order, expected_run_id="p3-old", expected_exit_code=0)[1], "REPORT_CHECKS_OUT_OF_ORDER")
+
+        bad_nan = self.work / "tamp-nan.json"
+        bad_nan.write_text(s_old.read_text(encoding="utf-8").replace('"warn_count": 0', '"warn_count": NaN'), encoding="utf-8")
+        self.assertEqual(verify_lint_report(bad_nan, expected_run_id="p3-old", expected_exit_code=0)[1], "REPORT_CORRUPT")
+
+        # --- §3.5: B03 release chain requires active pointer binding ---
+        (pdir / "DECISIONS.md").write_text(
+            "- 正式发布｜B1｜2026-10-01｜spec-v2.0.md｜spec-v1.0.md｜完整接替\n",
+            encoding="utf-8",
+        )
+        (pdir / "CURRENT.md").write_text("# No active pointer row\n", encoding="utf-8")
+        rp_np, cp_np = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp_np, 2)
+        rc_np = _check(rp_np, "releases.chain")
+        self.assertEqual(rc_np["status"], FAIL)
+        self.assertIn("ACTIVE_POINTER_MISSING", rc_np["families"][0]["reasons"])  # type: ignore[index]
+
+        # Duplicate active pointer rows fail all families in project
+        (pdir / "CURRENT.md").write_text(
+            "**现行依据｜A。** [s](spec-v2.0.md)\n**现行依据｜B。** [s](spec-v2.0.md)\n",
+            encoding="utf-8",
+        )
+        rp_dp, cp_dp = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp_dp, 2)
+        self.assertEqual(_check(rp_dp, "releases.chain")["counts"]["families_passed"], 0)  # type: ignore[index]
+        (pdir / "DECISIONS.md").write_text("# Dec\n", encoding="utf-8")
+
+        # --- §3.6: B07 unsafe/hardlink wikilink never exempted + bad issue_type no TypeError ---
+        (pdir / "CURRENT.md").write_text("# Alpha\n[[docs/hl]]\n", encoding="utf-8")
+        (pdir / "docs").mkdir(exist_ok=True)
+        hl_src = pdir / "docs/hl.md"
+        hl_src.write_text("hardlink body\n", encoding="utf-8")
+        hl_twin = pdir / "docs/hl-twin.md"
+        os.link(hl_src, hl_twin)
+        self.addCleanup(lambda: hl_twin.unlink() if hl_twin.exists() else None)
+        bl_hl = self.work / "bl-hl.json"
+        bl_hl.write_text(json.dumps({
+            "entries": [{
+                "source": "02-Projects-项目/alpha/CURRENT.md",
+                "target": "docs/hl",
+                "issue_type": "BROKEN_LINK",
+                "approved_by": "D-TEST",
+            }]
+        }), encoding="utf-8")
+        rp_hl, cp_hl = run_lint(str(v), baseline_path=str(bl_hl), today_str="2026-12-26")
+        self.assertEqual(cp_hl, 2)
+        lc_hl = _check(rp_hl, "projects.links")
+        self.assertEqual(lc_hl["reason"], "UNSAFE_LINK_DETECTED")
+        self.assertEqual(lc_hl["counts"]["broken_exempted"], 0)  # type: ignore[index]
+        hl_twin.unlink()
+
+        # Baseline with array issue_type returns FAIL INVALID_BASELINE_FILE (no TypeError)
+        bl_bad_t = self.work / "bl-bad-type.json"
+        bl_bad_raw = json.dumps({
+            "entries": [{"source": "02-Projects-项目/alpha/CURRENT.md", "target": "x.md", "issue_type": ["BROKEN_LINK"], "approved_by": "D"}]
+        }).encode("utf-8")
+        bl_bad_t.write_bytes(bl_bad_raw)
+        rp_bt, cp_bt = run_lint(str(v), baseline_path=str(bl_bad_t), today_str="2026-12-26")
+        self.assertEqual(cp_bt, 2)
+        self.assertEqual(_check(rp_bt, "projects.links")["reason"], "INVALID_BASELINE_FILE")
+        self.assertEqual(bl_bad_t.read_bytes(), bl_bad_raw)
+        (pdir / "CURRENT.md").write_text("# Alpha\n", encoding="utf-8")
+
+        # --- §3.7: Oversized AI-POLICY (>2MB) returns FAIL POLICY_SIZE_EXCEEDED + scan failure UNKNOWN ---
+        pol = v / "AI-POLICY.md"
+        pol.write_bytes(b"p" * 2_100_000)
+        rp_bigp, cp_bigp = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp_bigp, 2)
+        self.assertEqual(_check(rp_bigp, "core.entries")["status"], FAIL)
+        self.assertEqual(_check(rp_bigp, "core.entries")["reason"], "POLICY_SIZE_EXCEEDED")
+        pol.write_text("# AI-POLICY\n", encoding="utf-8")
+
+        # Directory scan PermissionError -> UNKNOWN (not silent PASS)
+        orig_scandir = os.scandir
+
+        def _deny_docs(path="."):
+            if str(path).replace("\\", "/").endswith("/alpha/docs"):
+                raise PermissionError("denied")
+            return orig_scandir(path)
+
+        with mock.patch.object(os, "scandir", side_effect=_deny_docs):
+            rp_pe, cp_pe = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp_pe, 1)
+        self.assertEqual(_check(rp_pe, "projects.registry")["status"], UNKNOWN)
+        self.assertEqual(_check(rp_pe, "projects.links")["status"], UNKNOWN)
+
+        # --- §3.8: C04 explicit null status, trailing junk date, future date ---
+        cdir = v / "03-Inbox-收件箱/Candidates-候选"
+        for cname, payload, exp_reason in (
+            ("null-status.json", {"id": "c1", "status": None, "created_at": "2026-12-26T00:00:00Z"}, "INVALID_CANDIDATE_JSON"),
+            ("junk-date.json", {"id": "c2", "status": "pending", "created_at": "2026-12-26BAD"}, "INVALID_CANDIDATE_JSON"),
+            ("future-date.json", {"id": "c3", "status": "pending", "created_at": "2027-01-01"}, "FUTURE_CANDIDATE_DATE"),
+        ):
+            fp = cdir / cname
+            fp.write_text(json.dumps(payload), encoding="utf-8")
+            rp_c, cp_c = run_lint(str(v), today_str="2026-12-26")
+            self.assertEqual(cp_c, 1, (cname, rp_c))
+            self.assertEqual(_check(rp_c, "inbox.candidates")["reason"], exp_reason, cname)
+            fp.unlink()
 
 
 if __name__ == "__main__":

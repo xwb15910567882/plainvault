@@ -61,18 +61,44 @@ def _normalize_layout(layout: str) -> str:
     raise ValueError("未知项目布局")
 
 
-def _check_no_dual_project_roots(v: Path) -> None:
-    targets = {name.casefold() if os.name == "nt" else name for name in _ALL_PROJECT_ROOTS}
+def _validate_vault_layout(v: Path, canon_layout: str, expected_folder: str, index_text: str) -> None:
+    targets = {name.casefold() if os.name == "nt" else name: name for name in _ALL_PROJECT_ROOTS}
     found: list[str] = []
     try:
         with os.scandir(v) as it:
             for entry in it:
                 key = entry.name.casefold() if os.name == "nt" else entry.name
                 if key in targets:
+                    try:
+                        st = os.lstat(entry.path)
+                    except OSError:
+                        require(False, "VAULT_UNREADABLE: 无法读取项目根目录属性")
+                    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                    require(
+                        stat.S_ISDIR(st.st_mode)
+                        and not stat.S_ISLNK(st.st_mode)
+                        and not (reparse_attr and ((getattr(st, "st_file_attributes", 0) or 0) & reparse_attr)),
+                        "UNSAFE_LINK_DETECTED: 项目根目录存在重定向或非目录项",
+                    )
                     found.append(entry.name)
     except OSError:
-        return
+        raise ValueError("VAULT_UNREADABLE: 无法枚举知识库根目录") from None
+
     require(len(found) <= 1, "DUAL_PROJECT_ROOTS: 检测到新旧项目根并存，阻断检查")
+    require(len(found) == 1, f"LAYOUT_ROOT_MISSING: 缺少指定布局的项目根目录 {expected_folder}")
+    exp_key = expected_folder.casefold() if os.name == "nt" else expected_folder
+    found_key = found[0].casefold() if os.name == "nt" else found[0]
+    require(found_key == exp_key, f"LAYOUT_MISMATCH: 请求布局 {canon_layout} 需要 {expected_folder}，但检测到 {found[0]}")
+
+    for other_folder in _ALL_PROJECT_ROOTS:
+        o_key = other_folder.casefold() if os.name == "nt" else other_folder
+        if o_key == exp_key:
+            continue
+        other_re = re.compile(PROJECT.format(folder=re.escape(other_folder)))
+        require(
+            not other_re.search(index_text),
+            f"INDEX_LAYOUT_MISMATCH: AI-INDEX.md 指向非当前布局目录 {other_folder}",
+        )
 
 
 def parse_iso_date(value: object) -> date:
@@ -317,10 +343,10 @@ def inspect(
     v = Path(v).resolve(strict=True)
     require(v.is_dir(), "知识库根目录不存在")
     canon_layout = _normalize_layout(layout)
-    _check_no_dual_project_roots(v)
+    folder, approval_id = _LAYOUT_CONFIG[canon_layout]
     read(v / "AI-POLICY.md")
     index = read(v / "AI-INDEX.md")
-    folder, approval_id = _LAYOUT_CONFIG[canon_layout]
+    _validate_vault_layout(v, canon_layout, folder, index)
     project = re.compile(PROJECT.format(folder=re.escape(folder)))
     names = list(dict.fromkeys(x.replace("%20", " ") for x in project.findall(index)))
     require(len(names) <= 64, "登记项目过多，定向范围待核")

@@ -1957,6 +1957,49 @@ class V2LayoutSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "DUAL_PROJECT_ROOTS"):
             gap_check.inspect(vault, None, today=self.TODAY, init=True, layout="v2")
 
+    def test_v2_layout_mismatch_index_mismatch_and_unreadable_root(self):
+        v2_vault, _ = self._build_v2_project("v2-mm")
+        # Pure V2 vault with wrong requested layout MUST fail (never emit empty BASELINE)
+        for wrong_lay in ("classic", "community", "legacy"):
+            with self.assertRaisesRegex(ValueError, "LAYOUT_MISMATCH"):
+                gap_check.inspect(v2_vault, None, today=self.TODAY, init=True, layout=wrong_lay)
+            sf = self.work / f"mm-{wrong_lay}.json"
+            out, code = guard_state.run_guard_state(str(v2_vault), str(sf), "2027-01-01", init=True, layout=wrong_lay)
+            self.assertEqual(code, 2, wrong_lay)
+            self.assertIn("LAYOUT_MISMATCH", out["reason"])
+            self.assertFalse(sf.exists())
+
+        # Reverse mismatch: pure community vault with layout="v2"
+        comm_vault = self.work / "comm-mm"
+        (comm_vault / "projects/demo").mkdir(parents=True)
+        (comm_vault / "AI-POLICY.md").write_text("# p\n", encoding="utf-8")
+        (comm_vault / "AI-INDEX.md").write_text("[demo](projects/demo/README.md)\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "LAYOUT_MISMATCH"):
+            gap_check.inspect(comm_vault, None, today=self.TODAY, init=True, layout="v2")
+
+        # Valid legacy alias works on pure community vault
+        leg_res = gap_check.inspect(comm_vault, None, today=self.TODAY, init=True, layout="legacy")
+        self.assertEqual(leg_res["status"], "BASELINE")
+        self.assertEqual(leg_res["next_state"]["layout"], "legacy-public")
+
+        # Index pointing to another layout's project root rejected
+        idx_mm = self.work / "idx-mm"
+        (idx_mm / "02-Projects-项目/a").mkdir(parents=True)
+        (idx_mm / "AI-POLICY.md").write_text("# p\n", encoding="utf-8")
+        (idx_mm / "AI-INDEX.md").write_text("[old](projects/old/README.md)\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "INDEX_LAYOUT_MISMATCH"):
+            gap_check.inspect(idx_mm, None, today=self.TODAY, init=True, layout="v2")
+
+        # Unreadable vault root enumeration fails closed (never swallowed)
+        sf_unr = self.work / "unr-state.json"
+        with mock.patch("os.scandir", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(ValueError, "VAULT_UNREADABLE"):
+                gap_check.inspect(v2_vault, None, today=self.TODAY, init=True, layout="v2")
+            out_u, code_u = guard_state.run_guard_state(str(v2_vault), str(sf_unr), "2027-01-01", init=True, layout="v2")
+        self.assertEqual(code_u, 2)
+        self.assertIn("VAULT_UNREADABLE", out_u["reason"])
+        self.assertFalse(sf_unr.exists())
+
 
 def main() -> int:
     global WORKDIR

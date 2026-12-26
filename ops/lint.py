@@ -267,7 +267,106 @@ def _check_chain_links_and_stat(root_resolved: Path, rel_posix: str) -> tuple[os
     return st, None
 
 
+FULL_LINT_CHECK_IDS: tuple[str, ...] = (
+    "core.entries",
+    "inbox.candidates",
+    "layout.structure",
+    "projects.current",
+    "projects.links",
+    "projects.registry",
+    "releases.chain",
+    "temp_cards.due",
+)
+EARLY_STOP_CHECK_ID_SETS: tuple[tuple[str, ...], ...] = (
+    ("layout.structure",),
+    ("core.entries", "layout.structure"),
+)
+_VALID_CHECK_STATUSES = frozenset({PASS, WARN, FAIL, UNKNOWN, NOT_CONFIGURED})
+_VALID_REPORT_LAYOUTS = frozenset({LAYOUT_LEGACY, LAYOUT_CLASSIC, LAYOUT_V2})
+
+
+def _reject_non_finite(_token: str) -> None:
+    raise ValueError("NON_FINITE_JSON")
+
+
+def _file_identity(st: os.stat_result | None) -> tuple[int, int] | None:
+    if st is None:
+        return None
+    dev = getattr(st, "st_dev", None)
+    ino = getattr(st, "st_ino", None)
+    if dev is None or ino is None or (dev == 0 and ino == 0):
+        return None
+    return (int(dev), int(ino))
+
+
+def _paths_collide(a: Path, b: Path) -> bool:
+    if os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b))):
+        return True
+    try:
+        if a.exists() and b.exists():
+            return os.path.samefile(a, b)
+    except OSError:
+        return True
+    return False
+
+
+def _conditional_rollback_file(
+    target_path: Path,
+    *,
+    written_bytes: bytes,
+    written_fid: tuple[int, int] | None,
+    prev_bytes: bytes | None,
+    prev_sha: str | None,
+) -> tuple[bool, bool, bool]:
+    """Roll back `target_path` ONLY if it still matches what we wrote.
+
+    Returns `(previous_preserved, rolled_back, third_party_modified)`.
+    """
+    try:
+        cur_st = os.lstat(target_path)
+    except FileNotFoundError:
+        return False, False, True
+    except OSError:
+        return False, False, True
+    cur_fid = _file_identity(cur_st)
+    if written_fid is None or cur_fid != written_fid:
+        return False, False, True
+    try:
+        cur_bytes = target_path.read_bytes()
+    except OSError:
+        return False, False, True
+    if cur_bytes != written_bytes:
+        return False, False, True
+
+    if prev_bytes is None:
+        try:
+            target_path.unlink()
+            return (not target_path.exists()), True, False
+        except OSError:
+            return False, False, False
+
+    tmp_rb = target_path.parent / f".tmp-rollback-{uuid.uuid4().hex}.part"
+    try:
+        with tmp_rb.open("xb") as handle:
+            handle.write(prev_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if tmp_rb.read_bytes() != prev_bytes:
+            _unlink_quiet(tmp_rb)
+            return False, False, False
+        os.replace(tmp_rb, target_path)
+        rb_bytes = target_path.read_bytes()
+        rb_sha = hashlib.sha256(rb_bytes).hexdigest().upper()
+        ok = rb_bytes == prev_bytes and (prev_sha is None or rb_sha == prev_sha)
+        return ok, ok, False
+    except OSError:
+        _unlink_quiet(tmp_rb)
+        return False, False, False
+
+
 def _validate_external_file_target(root_resolved: Path | None, out_str: str) -> tuple[Path | None, str | None]:
+    if root_resolved is None:
+        return None, "INVALID_DIRECTORY"
     if not isinstance(out_str, str) or not out_str.strip() or has_control_chars(out_str):
         return None, "INVALID_OUTPUT_PATH"
     lex = _lexical_path_error(out_str)
@@ -280,7 +379,7 @@ def _validate_external_file_target(root_resolved: Path | None, out_str: str) -> 
     if p_err is not None or parent is None:
         return None, p_err or "INVALID_OUTPUT_PATH"
     target = parent / raw.name
-    if root_resolved is not None and not _is_isolated_external(root_resolved, target):
+    if not _is_isolated_external(root_resolved, target):
         return None, "UNSAFE_OUTPUT_PATH"
     if is_reparse_or_link(target):
         return None, "UNSAFE_LINK_DETECTED"
@@ -329,7 +428,7 @@ def verify_lint_report(
         return None, "REPORT_SIZE_INVALID"
     try:
         raw = report_path.read_bytes()
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
     except (OSError, ValueError, UnicodeDecodeError):
         return None, "REPORT_CORRUPT"
     if not isinstance(data, dict):
@@ -355,7 +454,7 @@ def verify_lint_report(
         return None, "REPORT_SCHEMA_VERSION_MISMATCH"
     if data["helper_version"] != expected_helper_version:
         return None, "REPORT_HELPER_VERSION_DRIFT"
-    if data["run_id"] != expected_run_id:
+    if not isinstance(data["run_id"], str) or data["run_id"] != expected_run_id:
         return None, "REPORT_RUN_ID_MISMATCH"
 
     checked_dt = _parse_aware_utc(data["checked_at"])
@@ -367,8 +466,33 @@ def verify_lint_report(
         return None, "REPORT_TIMESTAMP_FUTURE"
 
     checks = data["checks"]
-    if not isinstance(checks, list) or not all(isinstance(c, dict) and "id" in c and "status" in c for c in checks):
+    if not isinstance(checks, list) or not checks:
         return None, "REPORT_CHECKS_INVALID"
+    ids: list[str] = []
+    for c in checks:
+        if not isinstance(c, dict):
+            return None, "REPORT_CHECKS_INVALID"
+        cid = c.get("id")
+        cst = c.get("status")
+        creason = c.get("reason")
+        ccounts = c.get("counts")
+        if (
+            not isinstance(cid, str)
+            or not cid
+            or cst not in _VALID_CHECK_STATUSES
+            or not isinstance(creason, str)
+            or not creason
+            or not isinstance(ccounts, dict)
+        ):
+            return None, "REPORT_CHECKS_INVALID"
+        if cid not in FULL_LINT_CHECK_IDS:
+            return None, "REPORT_CHECKS_UNKNOWN_ID"
+        ids.append(cid)
+    if len(ids) != len(set(ids)):
+        return None, "REPORT_CHECKS_DUPLICATE_ID"
+    if ids != sorted(ids):
+        return None, "REPORT_CHECKS_OUT_OF_ORDER"
+
     expected_counts = _count_statuses(checks)
     for k in ("warn_count", "fail_count", "unknown_count"):
         if type(data[k]) is not int or data[k] != expected_counts[k]:
@@ -380,6 +504,20 @@ def verify_lint_report(
     exp_status = aggregate_status(checks)
     if data["status"] != exp_status:
         return None, "REPORT_STATUS_MISMATCH"
+
+    id_tuple = tuple(ids)
+    is_full = id_tuple == FULL_LINT_CHECK_IDS
+    is_early_stop = id_tuple in EARLY_STOP_CHECK_ID_SETS and exp_status in (FAIL, UNKNOWN)
+    if not is_full and not is_early_stop:
+        return None, "REPORT_CHECKS_INCOMPLETE_OR_UNKNOWN"
+
+    rep_layout = data["layout"]
+    if exp_status in (PASS, WARN):
+        if rep_layout not in _VALID_REPORT_LAYOUTS:
+            return None, "REPORT_LAYOUT_INVALID"
+    elif rep_layout is not None and rep_layout not in _VALID_REPORT_LAYOUTS:
+        return None, "REPORT_LAYOUT_INVALID"
+
     exp_code = lint_exit_code(exp_status)
     if type(data["exit_code"]) is not int or data["exit_code"] != exp_code:
         return None, "REPORT_EXIT_CODE_MISMATCH"
@@ -412,11 +550,24 @@ def _publish_verified_report(
     payload: dict[str, object],
     *,
     started_at: datetime,
-) -> tuple[bool, str | None]:
-    """Write report to temp file, fsync, verify readback, atomically replace, and re-verify."""
+) -> tuple[bool, str | None, dict[str, bool]]:
+    """Write report to temp file, fsync, verify readback, atomically replace, re-verify, and conditionally roll back."""
     raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     if len(raw) > MAX_REPORT_BYTES:
-        return False, "REPORT_TOO_LARGE"
+        return False, "REPORT_TOO_LARGE", {"previous_preserved": True, "rolled_back": False, "third_party_modified": False}
+
+    prev_bytes: bytes | None = None
+    prev_sha: str | None = None
+    if out_path.exists():
+        st_prev, err_prev = _stat_meta(out_path)
+        if err_prev is not None or st_prev is None or not stat.S_ISREG(st_prev.st_mode) or st_prev.st_nlink != 1:
+            return False, "UNSAFE_OUTPUT_TARGET", {"previous_preserved": True, "rolled_back": False, "third_party_modified": False}
+        try:
+            prev_bytes = out_path.read_bytes()
+            prev_sha = hashlib.sha256(prev_bytes).hexdigest().upper()
+        except OSError:
+            return False, "UNREADABLE_OUTPUT_PATH", {"previous_preserved": True, "rolled_back": False, "third_party_modified": False}
+
     tmp_path = out_path.parent / f".tmp-lint-{uuid.uuid4().hex}.part"
     try:
         with tmp_path.open("xb") as handle:
@@ -424,10 +575,10 @@ def _publish_verified_report(
             handle.flush()
             os.fsync(handle.fileno())
     except FileExistsError:
-        return False, "TEMP_FILE_CONFLICT"
+        return False, "TEMP_FILE_CONFLICT", {"previous_preserved": True, "rolled_back": False, "third_party_modified": False}
     except OSError:
         _unlink_quiet(tmp_path)
-        return False, "REPORT_WRITE_FAILED"
+        return False, "REPORT_WRITE_FAILED", {"previous_preserved": True, "rolled_back": False, "third_party_modified": False}
 
     completed_at = _utc_now()
     if completed_at < started_at:
@@ -443,13 +594,15 @@ def _publish_verified_report(
     )
     if v_err is not None:
         _unlink_quiet(tmp_path)
-        return False, v_err
+        return False, v_err, {"previous_preserved": True, "rolled_back": False, "third_party_modified": False}
 
     try:
+        tmp_st = os.lstat(tmp_path)
+        written_fid = _file_identity(tmp_st)
         os.replace(tmp_path, out_path)
     except OSError:
         _unlink_quiet(tmp_path)
-        return False, "REPORT_REPLACE_FAILED"
+        return False, "REPORT_REPLACE_FAILED", {"previous_preserved": True, "rolled_back": False, "third_party_modified": False}
 
     _rb, rb_err = verify_lint_report(
         out_path,
@@ -461,8 +614,19 @@ def _publish_verified_report(
         expected_sha256=str(payload["report_sha256"]),
     )
     if rb_err is not None:
-        return False, "PUBLISHED_READBACK_UNVERIFIED"
-    return True, None
+        prev_pres, rolled, tp_mod = _conditional_rollback_file(
+            out_path,
+            written_bytes=raw,
+            written_fid=written_fid,
+            prev_bytes=prev_bytes,
+            prev_sha=prev_sha,
+        )
+        return (
+            False,
+            "PUBLISHED_READBACK_UNVERIFIED",
+            {"previous_preserved": prev_pres, "rolled_back": rolled, "third_party_modified": tp_mod},
+        )
+    return True, None, {"previous_preserved": False, "rolled_back": False, "third_party_modified": False}
 
 
 def _atomic_write_json(path: Path, data_obj: dict[str, object]) -> tuple[bool, str | None]:
@@ -485,6 +649,26 @@ def _atomic_write_json(path: Path, data_obj: dict[str, object]) -> tuple[bool, s
         return False, "RECEIPT_WRITE_FAILED"
 
 
+def _load_existing_receipt(receipt_path: Path) -> tuple[dict[str, object] | None, str | None]:
+    st, err = _stat_meta(receipt_path)
+    if err == "FILE_MISSING":
+        return None, None
+    if err is not None or st is None or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return None, "EXISTING_RECEIPT_INVALID"
+    if st.st_size <= 0 or st.st_size > MAX_REPORT_BYTES:
+        return None, "EXISTING_RECEIPT_INVALID"
+    try:
+        parsed = json.loads(receipt_path.read_bytes().decode("utf-8"), parse_constant=_reject_non_finite)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None, "EXISTING_RECEIPT_INVALID"
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("latest"), dict):
+        return None, "EXISTING_RECEIPT_INVALID"
+    last_pass = parsed.get("last_pass")
+    if last_pass is not None and not isinstance(last_pass, dict):
+        return None, "EXISTING_RECEIPT_INVALID"
+    return parsed, None
+
+
 def promote_lint_report(
     staged_report_path: Path,
     active_report_path: Path,
@@ -497,9 +681,57 @@ def promote_lint_report(
     expected_helper_version: str = HELPER_VERSION,
     previous_receipt: dict[str, object] | None = None,
 ) -> tuple[dict[str, object], int]:
-    """Verify a staged lint report after exit, promote it atomically, and bind main receipt (R3)."""
+    """Verify a staged lint report after exit, promote it atomically with rollback, and bind main receipt (R3)."""
     if not isinstance(expected_run_id, str) or not _RUN_ID_RE.fullmatch(expected_run_id):
-        return {"schema": 1, "status": FAIL, "reason": "INVALID_RUN_ID"}, 2
+        return {"schema": 1, "status": FAIL, "reason": "INVALID_RUN_ID", "promoted": False, "previous_preserved": True}, 2
+
+    if (
+        _paths_collide(staged_report_path, active_report_path)
+        or _paths_collide(staged_report_path, receipt_path)
+        or _paths_collide(active_report_path, receipt_path)
+    ):
+        return {
+            "schema": 1,
+            "status": FAIL,
+            "reason": "PROMOTE_PATH_CONFLICT",
+            "promoted": False,
+            "previous_preserved": True,
+        }, 2
+
+    for p in (staged_report_path, active_report_path, receipt_path):
+        parent_ok, p_err = validate_safe_dir(str(p.parent))
+        if p_err is not None or parent_ok is None or is_reparse_or_link(p):
+            return {
+                "schema": 1,
+                "status": FAIL,
+                "reason": p_err or "UNSAFE_LINK_DETECTED",
+                "promoted": False,
+                "previous_preserved": True,
+            }, 2
+
+    effective_prev = previous_receipt
+    if effective_prev is None:
+        disk_prev, dp_err = _load_existing_receipt(receipt_path)
+        if dp_err is not None:
+            return {
+                "schema": 1,
+                "status": UNKNOWN,
+                "reason": dp_err,
+                "promoted": False,
+                "previous_preserved": True,
+            }, 1
+        effective_prev = disk_prev
+
+    if isinstance(effective_prev, dict):
+        prev_latest = effective_prev.get("latest")
+        if isinstance(prev_latest, dict) and prev_latest.get("run_id") == expected_run_id:
+            return {
+                "schema": 1,
+                "status": FAIL,
+                "reason": "DUPLICATE_RUN_ID",
+                "promoted": False,
+                "previous_preserved": True,
+            }, 2
 
     verified, v_err = verify_lint_report(
         staged_report_path,
@@ -517,6 +749,30 @@ def promote_lint_report(
             "promoted": False,
             "previous_preserved": True,
         }, 1
+
+    prev_active_bytes: bytes | None = None
+    prev_active_sha: str | None = None
+    if active_report_path.exists():
+        pa_st, pa_err = _stat_meta(active_report_path)
+        if pa_err is not None or pa_st is None or not stat.S_ISREG(pa_st.st_mode) or pa_st.st_nlink != 1:
+            return {
+                "schema": 1,
+                "status": UNKNOWN,
+                "reason": "UNSAFE_ACTIVE_REPORT",
+                "promoted": False,
+                "previous_preserved": True,
+            }, 1
+        try:
+            prev_active_bytes = active_report_path.read_bytes()
+            prev_active_sha = hashlib.sha256(prev_active_bytes).hexdigest().upper()
+        except OSError:
+            return {
+                "schema": 1,
+                "status": UNKNOWN,
+                "reason": "ACTIVE_REPORT_UNREADABLE",
+                "promoted": False,
+                "previous_preserved": True,
+            }, 1
 
     try:
         raw = staged_report_path.read_bytes()
@@ -544,6 +800,7 @@ def promote_lint_report(
                 "promoted": False,
                 "previous_preserved": True,
             }, 1
+        written_fid = _file_identity(os.lstat(tmp_active))
         os.replace(tmp_active, active_report_path)
     except OSError:
         _unlink_quiet(tmp_active)
@@ -565,17 +822,26 @@ def promote_lint_report(
         expected_sha256=str(verified["report_sha256"]),
     )
     if rb_err is not None or rb is None:
+        prev_pres, rolled, tp_mod = _conditional_rollback_file(
+            active_report_path,
+            written_bytes=raw,
+            written_fid=written_fid,
+            prev_bytes=prev_active_bytes,
+            prev_sha=prev_active_sha,
+        )
         return {
             "schema": 1,
             "status": UNKNOWN,
             "reason": "PROMOTED_READBACK_UNVERIFIED",
             "promoted": False,
-            "previous_preserved": True,
+            "previous_preserved": prev_pres,
+            "rolled_back": rolled,
+            "third_party_modified": tp_mod,
         }, 1
 
     prev_last_pass = None
-    if isinstance(previous_receipt, dict) and isinstance(previous_receipt.get("last_pass"), dict):
-        prev_last_pass = dict(previous_receipt["last_pass"])
+    if isinstance(effective_prev, dict) and isinstance(effective_prev.get("last_pass"), dict):
+        prev_last_pass = dict(effective_prev["last_pass"])
 
     entry = {
         "run_id": rb["run_id"],
@@ -595,20 +861,30 @@ def promote_lint_report(
     }
     r_ok, r_err = _atomic_write_json(receipt_path, receipt)
     if not r_ok:
+        prev_pres, rolled, tp_mod = _conditional_rollback_file(
+            active_report_path,
+            written_bytes=raw,
+            written_fid=written_fid,
+            prev_bytes=prev_active_bytes,
+            prev_sha=prev_active_sha,
+        )
         return {
             "schema": 1,
             "status": UNKNOWN,
             "reason": r_err or "RECEIPT_WRITE_FAILED",
-            "promoted": True,
-            "previous_preserved": True,
+            "promoted": False,
+            "previous_preserved": prev_pres,
+            "rolled_back": rolled,
+            "third_party_modified": tp_mod,
         }, 1
     return receipt, lint_exit_code(str(rb["status"]))
 
 
 def _load_baseline(
     baseline_str: str | None,
+    root_resolved: Path | None = None,
 ) -> tuple[dict[tuple[str, str, str], dict[str, object]] | None, str | None, str | None]:
-    """Load optional B07 baseline JSON. Returns `(entries_map, status_override, reason)`."""
+    """Load optional external B07 baseline JSON. Never opens files inside the vault."""
     if baseline_str is None:
         return None, None, None
     b_path = Path(baseline_str)
@@ -619,10 +895,14 @@ def _load_baseline(
         return None, FAIL, lex
     parent, p_err = validate_safe_dir(str(b_path.parent))
     if p_err == "PATH_NOT_FOUND":
+        if root_resolved is not None and not _is_isolated_external(root_resolved, Path(os.path.normpath(str(b_path)))):
+            return None, FAIL, "UNSAFE_BASELINE_PATH"
         return None, WARN, "BASELINE_FILE_MISSING"
     if p_err is not None or parent is None:
         return None, FAIL if p_err in ("UNSAFE_LINK_DETECTED", "UNC_PATH_REJECTED", "UNSUPPORTED_PATH_FORM") else UNKNOWN, p_err or "BASELINE_UNREADABLE"
     target = parent / b_path.name
+    if root_resolved is not None and not _is_isolated_external(root_resolved, target):
+        return None, FAIL, "UNSAFE_BASELINE_PATH"
     st, st_err = _stat_meta(target)
     if st_err == "FILE_MISSING":
         return None, WARN, "BASELINE_FILE_MISSING"
@@ -633,7 +913,7 @@ def _load_baseline(
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_BASELINE_BYTES:
         return None, FAIL, "INVALID_BASELINE_FILE"
     try:
-        parsed = json.loads(target.read_bytes().decode("utf-8-sig"))
+        parsed = json.loads(target.read_bytes().decode("utf-8-sig"), parse_constant=_reject_non_finite)
     except (OSError, UnicodeDecodeError):
         return None, UNKNOWN, "BASELINE_UNREADABLE"
     except ValueError:
@@ -654,6 +934,7 @@ def _load_baseline(
             or not src.strip()
             or not isinstance(tgt, str)
             or not tgt.strip()
+            or not isinstance(issue_type, str)
             or issue_type not in _BASELINE_ALLOWED_ISSUES
             or not isinstance(approved_by, str)
             or not approved_by.strip()
@@ -664,7 +945,7 @@ def _load_baseline(
             return None, FAIL, "INVALID_BASELINE_FILE"
         if has_control_chars(tgt) or "\\" in tgt or ":" in tgt or ".." in tgt.split("/") or tgt.startswith("/"):
             return None, FAIL, "INVALID_BASELINE_FILE"
-        key = (src, tgt, str(issue_type))
+        key = (src, tgt, issue_type)
         if key in entries:
             return None, FAIL, "INVALID_BASELINE_FILE"
         entries[key] = item
@@ -708,23 +989,41 @@ def _has_decisions_exception(exceptions: list[object]) -> bool:
     return False
 
 
-def _scan_dir_for_equiv_versions(dir_path: Path) -> list[dict[str, object]]:
-    """Metadata-only scan for duplicate equivalent version filenames (e.g. v2.0 vs v02.0)."""
+def _scan_dir_for_equiv_versions(
+    root_resolved: Path,
+    dir_rel: str,
+) -> tuple[list[dict[str, object]], int, int]:
+    """Metadata-only scan for duplicate equivalent version filenames; reports unsafe/unreadable branches."""
     dupes: list[dict[str, object]] = []
+    unsafe_count = 0
+    unreadable_count = 0
+    dir_st, dir_err = _check_chain_links_and_stat(root_resolved, dir_rel)
+    if dir_err == "UNSAFE_LINK_DETECTED":
+        return dupes, 1, 0
+    if dir_err is not None or dir_st is None or not stat.S_ISDIR(dir_st.st_mode):
+        return dupes, 0, 1
+    dir_abs = root_resolved.joinpath(*dir_rel.split("/"))
     try:
-        entries = list(os.scandir(dir_path))
+        entries = list(os.scandir(dir_abs))
     except OSError:
-        return dupes
+        return dupes, 0, 1
     fam_counts: dict[tuple[str, tuple[int, ...]], list[str]] = defaultdict(list)
     for entry in entries:
         if entry.name in HIDDEN_DIRS:
             continue
         ep = Path(entry.path)
         st, err = _stat_meta(ep)
+        if err == "UNSAFE_LINK_DETECTED":
+            unsafe_count += 1
+            continue
         if err is not None or st is None:
+            unreadable_count += 1
             continue
         if stat.S_ISDIR(st.st_mode):
-            dupes.extend(_scan_dir_for_equiv_versions(ep))
+            sub_d, sub_u, sub_unr = _scan_dir_for_equiv_versions(root_resolved, f"{dir_rel}/{entry.name}")
+            dupes.extend(sub_d)
+            unsafe_count += sub_u
+            unreadable_count += sub_unr
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0:
             continue
@@ -737,17 +1036,20 @@ def _scan_dir_for_equiv_versions(dir_path: Path) -> list[dict[str, object]]:
     for (fam, ver), names in sorted(fam_counts.items()):
         if len(names) > 1:
             dupes.append({"family": fam, "version": ".".join(map(str, ver)), "count": len(names)})
-    return dupes
+    return dupes, unsafe_count, unreadable_count
 
 
 def _build_active_wiki_index(
     root_resolved: Path,
     active_projects: list[dict[str, object]],
-) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, str]]:
-    """Metadata-only filename index across active projects for bare wikilink ambiguity checks."""
+) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, str], set[str], int, int]:
+    """Metadata-only filename index across active projects; tracks unsafe hardlinks/links and unreadable dirs."""
     by_stem: dict[str, list[str]] = defaultdict(list)
     by_name: dict[str, list[str]] = defaultdict(list)
     by_rel: dict[str, str] = {}
+    unsafe_keys: set[str] = set()
+    unsafe_dirs = 0
+    unreadable_dirs = 0
 
     def _register(rel_posix: str) -> None:
         norm = _normalize_rel_posix(rel_posix)
@@ -761,34 +1063,60 @@ def _build_active_wiki_index(
         by_stem[stem.casefold()].append(norm)
 
     def _walk_meta(dir_rel: str) -> None:
-        dir_abs = root_resolved.joinpath(*dir_rel.split("/"))
-        st, err = _stat_meta(dir_abs)
-        if err is not None or st is None or not stat.S_ISDIR(st.st_mode):
+        nonlocal unsafe_dirs, unreadable_dirs
+        st, err = _check_chain_links_and_stat(root_resolved, dir_rel)
+        if err == "UNSAFE_LINK_DETECTED":
+            unsafe_dirs += 1
             return
+        if err is not None or st is None or not stat.S_ISDIR(st.st_mode):
+            unreadable_dirs += 1
+            return
+        dir_abs = root_resolved.joinpath(*dir_rel.split("/"))
         try:
             items = sorted(os.scandir(dir_abs), key=lambda e: e.name)
         except OSError:
+            unreadable_dirs += 1
             return
         for entry in items:
             if entry.name in HIDDEN_DIRS:
                 continue
             ep = Path(entry.path)
             est, eerr = _stat_meta(ep)
-            if eerr is not None or est is None:
-                continue
             child_rel = f"{dir_rel}/{entry.name}"
+            if eerr == "UNSAFE_LINK_DETECTED":
+                unsafe_dirs += 1
+                unsafe_keys.add(entry.name.casefold())
+                if entry.name.casefold().endswith(".md"):
+                    unsafe_keys.add(entry.name[:-3].casefold())
+                continue
+            if eerr is not None or est is None:
+                unreadable_dirs += 1
+                continue
             if stat.S_ISDIR(est.st_mode):
                 _walk_meta(child_rel)
             elif stat.S_ISREG(est.st_mode):
+                if est.st_nlink != 1:
+                    unsafe_keys.add(child_rel.casefold())
+                    unsafe_keys.add(entry.name.casefold())
+                    if entry.name.casefold().endswith(".md"):
+                        unsafe_keys.add(entry.name[:-3].casefold())
+                    continue
                 _register(child_rel)
 
     for proj in active_projects:
         entry = str(proj["entry"])
         if proj.get("kind") == "single":
-            _register(entry)
+            st, err = _check_chain_links_and_stat(root_resolved, entry)
+            if err == "UNSAFE_LINK_DETECTED":
+                unsafe_dirs += 1
+                continue
+            if err is None and st is not None and stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                _register(entry)
+            elif err is None and st is not None and stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+                unsafe_keys.add(entry.casefold())
         else:
             _walk_meta(entry.rsplit("/", 1)[0])
-    return by_stem, by_name, by_rel
+    return by_stem, by_name, by_rel, unsafe_keys, unsafe_dirs, unreadable_dirs
 
 
 def _parse_release_receipt_line(line: str) -> tuple[str, str, str, str, str, bool] | None:
@@ -857,6 +1185,7 @@ def _extract_active_version_pointers(current_text: str) -> tuple[dict[str, str],
 
 
 def _check_releases_chain(
+    root_resolved: Path,
     active_projects: list[dict[str, object]],
     doc_texts: dict[str, str],
     today: date,
@@ -890,7 +1219,8 @@ def _check_releases_chain(
         total_receipts += len(parsed_rows)
 
         active_pointers, ptr_issues = _extract_active_version_pointers(cur_text)
-        if ptr_issues:
+        proj_ptr_failed = bool(ptr_issues)
+        if proj_ptr_failed:
             failed_families += 1
             family_results.append({
                 "project": proj_id,
@@ -964,9 +1294,17 @@ def _check_releases_chain(
 
         for fam, edges in sorted(by_family.items()):
             reasons: list[str] = []
-            # If an earlier row for this same family already failed, ensure this family stays FAIL.
             prior_fail = any(r["project"] == proj_id and r["family"] == fam and r["status"] == FAIL for r in family_results)
             if prior_fail:
+                continue
+            if proj_ptr_failed:
+                failed_families += 1
+                family_results.append({
+                    "project": proj_id,
+                    "family": fam,
+                    "status": FAIL,
+                    "reasons": sorted(set(ptr_issues)),
+                })
                 continue
 
             outgoing: dict[str, list[tuple[int, str, str, str, str, str, bool, tuple[int, ...], tuple[int, ...]]]] = defaultdict(list)
@@ -989,6 +1327,7 @@ def _check_releases_chain(
                 reasons.append("MULTIPLE_PREDECESSORS")
 
             starts = sorted(n for n in nodes if incoming[n] == 0)
+            cur = ""
             if len(starts) == 0:
                 reasons.append("RECEIPT_CYCLE")
             elif len(starts) > 1:
@@ -1017,12 +1356,18 @@ def _check_releases_chain(
                     cur = target
                 if walked_edges != len(edges):
                     reasons.append("RECEIPT_CYCLE_OR_GAP")
-                active_ptr = active_pointers.get(fam)
-                if active_ptr is not None:
-                    if active_ptr in outgoing:
-                        reasons.append("HISTORICAL_STALE_POINTER")
-                    elif cur != active_ptr:
-                        reasons.append("ACTIVE_POINTER_MISMATCH")
+
+            active_ptr = active_pointers.get(fam)
+            if active_ptr is None:
+                reasons.append("ACTIVE_POINTER_MISSING")
+            else:
+                if active_ptr in outgoing:
+                    reasons.append("HISTORICAL_STALE_POINTER")
+                elif cur and cur != active_ptr:
+                    reasons.append("ACTIVE_POINTER_MISMATCH")
+                act_st, act_err = _check_chain_links_and_stat(root_resolved, f"{proj_dir}/{active_ptr}")
+                if act_err is not None or act_st is None or not stat.S_ISREG(act_st.st_mode) or act_st.st_nlink != 1:
+                    reasons.append("ACTIVE_TARGET_MISSING_OR_UNSAFE")
 
             if reasons:
                 failed_families += 1
@@ -1095,6 +1440,16 @@ def _iter_visible_temp_card_lines(text: str):
             yield line_no, [item.strip() for item in raw_line[2:].split("｜")]
 
 
+def _is_allowed_temp_card_receipt_path(r_rel: str) -> bool:
+    if not _is_safe_project_rel_md(r_rel):
+        return False
+    base = r_rel.rsplit("/", 1)[-1]
+    low = base.casefold()
+    if low == "decisions.md":
+        return True
+    return "receipt" in low or "回执" in base
+
+
 def _check_temp_cards(
     root_resolved: Path,
     active_projects: list[dict[str, object]],
@@ -1133,14 +1488,16 @@ def _check_temp_cards(
             continue
 
         declared_total += len(receipt_rels)
+        declared_receipt_keys: set[str] = {r.replace("\\", "/").casefold() for r in receipt_rels}
         groups: dict[str, list[tuple[str, str, date, str]]] = defaultdict(list)
         notices: dict[str, set[str]] = defaultdict(set)
         bad_keys: set[str] = set()
         seen_receipts: set[str] = set()
         notice_error = False
+        valid_records_proj = 0
 
         for r_rel in receipt_rels:
-            if not _is_safe_project_rel_md(r_rel):
+            if not _is_allowed_temp_card_receipt_path(r_rel):
                 invalid_count += 1
                 issues.append({"project": proj_id, "reason": "INVALID_RECEIPT_PATH"})
                 continue
@@ -1166,9 +1523,11 @@ def _check_temp_cards(
                 issues.append({"project": proj_id, "reason": "RECEIPT_UNDECODABLE"})
                 continue
 
+            receipt_rows_seen = 0
             for _ln, fields in _iter_visible_temp_card_lines(r_text):
                 if not fields:
                     continue
+                receipt_rows_seen += 1
                 if fields[0].startswith(_TEMP_CARD_NOTICE_TAG):
                     if len(fields) != 3 or fields[0] != _TEMP_CARD_NOTICE_TAG or fields[1] not in _TEMP_CARD_NOTICE_STATES:
                         notice_error = True
@@ -1202,9 +1561,16 @@ def _check_temp_cards(
                     invalid_count += 1
                     issues.append({"project": proj_id, "reason": "INVALID_CARD_PATH"})
                     continue
-                if old_rel.casefold() in (new_rel.casefold(), r_rel.casefold()) or new_rel.casefold() == r_rel.casefold():
+                old_cf = old_rel.replace("\\", "/").casefold()
+                new_cf = new_rel.replace("\\", "/").casefold()
+                if old_cf in declared_receipt_keys or new_cf in declared_receipt_keys:
                     invalid_count += 1
-                    bad_keys.add(old_rel.casefold())
+                    bad_keys.add(old_cf)
+                    issues.append({"project": proj_id, "reason": "RECEIPT_CARD_ROLE_CONFLICT"})
+                    continue
+                if old_cf == new_cf:
+                    invalid_count += 1
+                    bad_keys.add(old_cf)
                     issues.append({"project": proj_id, "reason": "SELF_OR_RECEIPT_PAIR"})
                     continue
 
@@ -1213,16 +1579,25 @@ def _check_temp_cards(
                 new_st, new_err = _check_chain_links_and_stat(root_resolved, f"{proj_dir}/{new_rel}")
                 if old_err is not None or old_st is None or not stat.S_ISREG(old_st.st_mode) or old_st.st_nlink != 1:
                     invalid_count += 1
-                    bad_keys.add(old_rel.casefold())
+                    bad_keys.add(old_cf)
                     issues.append({"project": proj_id, "reason": old_err or "CARD_TARGET_INVALID"})
                     continue
                 if new_err is not None or new_st is None or not stat.S_ISREG(new_st.st_mode) or new_st.st_nlink != 1:
                     invalid_count += 1
-                    bad_keys.add(old_rel.casefold())
+                    bad_keys.add(old_cf)
                     issues.append({"project": proj_id, "reason": new_err or "CARD_TARGET_INVALID"})
                     continue
 
-                groups[old_rel.casefold()].append((old_rel, new_rel, dt_val, fields[1]))
+                valid_records_proj += 1
+                groups[old_cf].append((old_rel, new_rel, dt_val, fields[1]))
+
+            if receipt_rows_seen == 0:
+                invalid_count += 1
+                issues.append({"project": proj_id, "reason": "EMPTY_OR_UNRECOGNIZED_RECEIPT"})
+
+        if valid_records_proj == 0 and invalid_count == 0:
+            invalid_count += 1
+            issues.append({"project": proj_id, "reason": "EMPTY_OR_UNRECOGNIZED_RECEIPT"})
 
         edges: dict[str, str] = {}
         for ok_key, rows in groups.items():
@@ -1303,6 +1678,21 @@ def _check_temp_cards(
     }
 
 
+def _parse_candidate_date(value: object) -> date | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if value.strip() != value:
+        return None
+    if _ISO_DATE_RE.fullmatch(value):
+        return _parse_iso_date(value)
+    norm = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    return dt.date()
+
+
 def _check_inbox_candidates(
     root_resolved: Path,
     layout_name: str,
@@ -1330,6 +1720,7 @@ def _check_inbox_candidates(
     unsafe = 0
     invalid_json = 0
     stale_candidates = 0
+    future_candidates = 0
     archive_nominations = 0
     compatible_states = 0
     candidates_total = 0
@@ -1392,29 +1783,29 @@ def _check_inbox_candidates(
                 invalid_json += 1
                 continue
             try:
-                parsed = json.loads(ep.read_bytes().decode("utf-8-sig"))
+                parsed = json.loads(ep.read_bytes().decode("utf-8-sig"), parse_constant=_reject_non_finite)
             except (OSError, ValueError, UnicodeDecodeError):
                 invalid_json += 1
                 continue
             if not isinstance(parsed, dict):
                 invalid_json += 1
                 continue
-            raw_status = parsed.get("status")
-            if raw_status is None:
+            if "status" not in parsed:
                 c_status = "pending"
-            elif isinstance(raw_status, str) and raw_status in _CANDIDATE_ALLOWED_STATUSES:
-                c_status = raw_status
             else:
-                invalid_json += 1
-                continue
+                raw_status = parsed["status"]
+                if isinstance(raw_status, str) and raw_status in _CANDIDATE_ALLOWED_STATUSES:
+                    c_status = raw_status
+                else:
+                    invalid_json += 1
+                    continue
 
             if c_status == "pending":
-                created_raw = parsed.get("created_at")
-                created_dt: date | None = None
-                if isinstance(created_raw, str) and len(created_raw) >= 10:
-                    created_dt = _parse_iso_date(created_raw[:10])
+                created_dt = _parse_candidate_date(parsed.get("created_at"))
                 if created_dt is None:
                     invalid_json += 1
+                elif created_dt > today:
+                    future_candidates += 1
                 elif (today - created_dt).days > CANDIDATE_STALE_DAYS:
                     stale_candidates += 1
             elif c_status in _CANDIDATE_NOMINATION_STATUSES:
@@ -1452,6 +1843,7 @@ def _check_inbox_candidates(
     counts: dict[str, object] = {
         "candidates_total": candidates_total,
         "stale_candidates": stale_candidates,
+        "future_candidates": future_candidates,
         "invalid_candidate_json": invalid_json,
         "archive_nominations": archive_nominations,
         "compatible_states": compatible_states,
@@ -1468,6 +1860,8 @@ def _check_inbox_candidates(
         return {"id": "inbox.candidates", "status": NOT_CONFIGURED, "reason": "INBOX_QUEUE_NOT_CONFIGURED", "counts": counts}
     if invalid_json > 0:
         return {"id": "inbox.candidates", "status": WARN, "reason": "INVALID_CANDIDATE_JSON", "counts": counts}
+    if future_candidates > 0:
+        return {"id": "inbox.candidates", "status": WARN, "reason": "FUTURE_CANDIDATE_DATE", "counts": counts}
     if stray_files > 0:
         return {"id": "inbox.candidates", "status": WARN, "reason": "INBOX_ROOT_STRAY_FILE", "counts": counts}
     if stale_candidates > 0:
@@ -1515,6 +1909,29 @@ def run_lint(
             if lex is not None:
                 return _arg_fail(lex)
 
+    # Validate root safety BEFORE any layout call or output write!
+    root_resolved, root_err = validate_safe_dir(root_str)
+    if root_err is not None or root_resolved is None:
+        return _arg_fail(root_err or "INVALID_DIRECTORY")
+
+    # Validate external json_out and baseline isolation + pairwise non-conflict BEFORE any branch writes.
+    out_target: Path | None = None
+    if json_out is not None:
+        out_target, out_err = _validate_external_file_target(root_resolved, json_out)
+        if out_err is not None or out_target is None:
+            return _arg_fail(out_err or "INVALID_OUTPUT_PATH")
+
+    if baseline_path is not None and out_target is not None:
+        b_raw_path = Path(baseline_path)
+        if b_raw_path.name and b_raw_path.name not in (".", "..") and not has_control_chars(baseline_path):
+            b_parent, b_perr = validate_safe_dir(str(b_raw_path.parent))
+            if b_perr is None and b_parent is not None:
+                b_cand = b_parent / b_raw_path.name
+                if _paths_collide(out_target, b_cand):
+                    return _arg_fail("BASELINE_OUTPUT_CONFLICT")
+            elif _paths_collide(out_target, Path(os.path.normpath(str(b_raw_path)))):
+                return _arg_fail("BASELINE_OUTPUT_CONFLICT")
+
     layout_res = detect_layout(root_str, requested=requested_layout, legacy_only=legacy_only)
     layout_name = layout_res.get("layout") if isinstance(layout_res.get("layout"), str) else None
 
@@ -1534,8 +1951,9 @@ def run_lint(
             layout_name=layout_name,
             run_id=eff_run_id,
             started_at=started_at,
-            root_resolved=None,
-            json_out=json_out,
+            root_resolved=root_resolved,
+            json_out=out_target.as_posix() if out_target is not None else None,
+            json_out_path=out_target,
             gate=gate,
             quiet=quiet,
         )
@@ -1552,8 +1970,9 @@ def run_lint(
             layout_name=layout_name,
             run_id=eff_run_id,
             started_at=started_at,
-            root_resolved=None,
-            json_out=json_out,
+            root_resolved=root_resolved,
+            json_out=out_target.as_posix() if out_target is not None else None,
+            json_out_path=out_target,
             gate=gate,
             quiet=quiet,
         )
@@ -1568,28 +1987,7 @@ def run_lint(
         },
     })
 
-    root_resolved, root_err = validate_safe_dir(root_str)
-    if root_err is not None or root_resolved is None:
-        checks.append({"id": "core.entries", "status": FAIL, "reason": root_err or "INVALID_DIRECTORY", "counts": {"checked": 0}})
-        return _finalize_lint(
-            checks,
-            layout_name=layout_name,
-            run_id=eff_run_id,
-            started_at=started_at,
-            root_resolved=None,
-            json_out=json_out,
-            gate=gate,
-            quiet=quiet,
-        )
-
-    # Validate json_out early so an unsafe path never passes silently.
-    out_target: Path | None = None
-    if json_out is not None:
-        out_target, out_err = _validate_external_file_target(root_resolved, json_out)
-        if out_err is not None or out_target is None:
-            return _arg_fail(out_err or "INVALID_OUTPUT_PATH")
-
-    # 1. core.entries (reads AGENTS.md, AI-POLICY.md, AI-INDEX.md; metadata-only stat on V2 USER.md)
+    # 1. core.entries (metadata-first size guard on AI-POLICY.md; metadata-only stat on V2 USER.md)
     core_missing = 0
     core_unsafe = 0
     core_unreadable = 0
@@ -1597,6 +1995,24 @@ def run_lint(
     core_fails: list[str] = []
     index_text: str | None = None
     for name in ("AGENTS.md", "AI-POLICY.md", "AI-INDEX.md"):
+        if name == "AI-POLICY.md":
+            p_st, p_err = _check_chain_links_and_stat(root_resolved, name)
+            if p_err == "FILE_MISSING":
+                core_missing += 1
+                continue
+            if p_err in ("UNSAFE_LINK_DETECTED", "PATH_ESCAPE"):
+                core_unsafe += 1
+                continue
+            if p_err is not None or p_st is None:
+                core_unreadable += 1
+                continue
+            if not stat.S_ISREG(p_st.st_mode) or p_st.st_nlink != 1:
+                core_unsafe += 1
+                continue
+            if p_st.st_size > POLICY_FAIL_BYTES:
+                core_fails.append("POLICY_SIZE_EXCEEDED")
+                continue
+
         raw, _norm, r_err = read_restricted_bytes(
             root_resolved,
             name,
@@ -1708,7 +2124,10 @@ def run_lint(
             req_files = [entry, str(proj["current"])]
             if not _has_decisions_exception(list(proj.get("exceptions", []))):  # type: ignore[arg-type]
                 req_files.append(f"{proj_dir}/DECISIONS.md")
-            equiv_dupes.extend(_scan_dir_for_equiv_versions(root_resolved.joinpath(*proj_dir.split("/"))))
+            sub_d, sub_u, sub_unr = _scan_dir_for_equiv_versions(root_resolved, proj_dir)
+            equiv_dupes.extend(sub_d)
+            reg_unsafe += sub_u
+            reg_unreadable += sub_unr
             current_files.append(str(proj["current"]))
 
         for rel_f in req_files:
@@ -1763,7 +2182,7 @@ def run_lint(
     elif not projects:
         reg_chk = {"id": "projects.registry", "status": FAIL, "reason": "NO_REGISTERED_PROJECTS", "counts": reg_counts}
     elif reg_unreadable:
-        reg_chk = {"id": "projects.registry", "status": UNKNOWN, "reason": "UNREADABLE_FILE", "counts": reg_counts}
+        reg_chk = {"id": "projects.registry", "status": UNKNOWN, "reason": "DIRECTORY_SCAN_INCOMPLETE", "counts": reg_counts}
     elif equiv_dupes:
         reg_chk = {"id": "projects.registry", "status": WARN, "reason": "AMBIGUOUS_VERSION_FAMILY", "counts": reg_counts}
     elif unregistered:
@@ -1798,7 +2217,7 @@ def run_lint(
         })
 
     # 4. projects.links (with B07 exact baseline & C02 ambiguous wikilink WARN)
-    baseline_map, baseline_status, baseline_reason = _load_baseline(baseline_path)
+    baseline_map, baseline_status, baseline_reason = _load_baseline(baseline_path, root_resolved)
     links_checked = 0
     broken_unexempt = 0
     broken_exempt = 0
@@ -1811,7 +2230,11 @@ def run_lint(
     unverified_pkg_refs = 0
     matched_baseline_keys: set[tuple[str, str, str]] = set()
 
-    by_stem, by_name, by_rel = _build_active_wiki_index(root_resolved, active_projects)
+    by_stem, by_name, by_rel, unsafe_wiki_keys, wiki_unsafe_dirs, wiki_unreadable_dirs = _build_active_wiki_index(
+        root_resolved, active_projects
+    )
+    link_unsafe += wiki_unsafe_dirs
+    link_unreadable += wiki_unreadable_dirs
 
     def _audit_md_link(src_rel: str, raw_target: str, allow_pkg: bool) -> None:
         nonlocal links_checked, broken_unexempt, broken_exempt, link_escaped, link_unsafe, link_unreadable, skipped_external, unverified_pkg_refs
@@ -1852,9 +2275,11 @@ def run_lint(
                 broken_unexempt += 1
         elif err is not None or st is None:
             link_unreadable += 1
+        elif stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+            link_unsafe += 1
 
     def _audit_wikilink(src_rel: str, raw_wiki: str) -> None:
-        nonlocal links_checked, broken_unexempt, broken_exempt, ambig_unexempt, ambig_exempt, link_escaped
+        nonlocal links_checked, broken_unexempt, broken_exempt, ambig_unexempt, ambig_exempt, link_escaped, link_unsafe, link_unreadable
         target = raw_wiki.split("|", 1)[0].split("#", 1)[0].strip()
         if not target:
             return
@@ -1868,13 +2293,46 @@ def run_lint(
             return
         if "/" in decoded:
             norm = _normalize_rel_posix(decoded)
-            hit = by_rel.get(norm.casefold()) or by_rel.get(f"{norm}.md".casefold())
-            if hit is not None:
+            candidates_rel: list[str] = [norm]
+            if not norm.casefold().endswith(".md"):
+                candidates_rel.append(f"{norm}.md")
+            src_parent = src_rel.rsplit("/", 1)[0] if "/" in src_rel else ""
+            if src_parent:
+                joined_p = Path(os.path.normpath(str((root_resolved / src_parent).joinpath(*norm.split("/")))))
+                if not is_within_root(root_resolved, joined_p):
+                    link_escaped += 1
+                    return
+                rel_from_src = joined_p.relative_to(root_resolved).as_posix()
+                if rel_from_src != norm:
+                    candidates_rel.append(rel_from_src)
+                    if not rel_from_src.casefold().endswith(".md"):
+                        candidates_rel.append(f"{rel_from_src}.md")
+
+            found_valid = False
+            saw_unreadable = False
+            for cand_rel in candidates_rel:
+                st, err = _check_chain_links_and_stat(root_resolved, cand_rel)
+                if err == "UNSAFE_LINK_DETECTED":
+                    link_unsafe += 1
+                    return
+                if err == "PATH_ESCAPE":
+                    link_escaped += 1
+                    return
+                if err == "FILE_MISSING":
+                    continue
+                if err is not None or st is None:
+                    saw_unreadable = True
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+                    link_unsafe += 1
+                    return
+                found_valid = True
+                break
+
+            if found_valid:
                 return
-            st, err = _check_chain_links_and_stat(root_resolved, norm)
-            if err == "FILE_MISSING":
-                st, err = _check_chain_links_and_stat(root_resolved, f"{norm}.md")
-            if err is None and st is not None:
+            if saw_unreadable:
+                link_unreadable += 1
                 return
             bkey = (src_rel, target, "BROKEN_LINK")
             if baseline_map is not None and bkey in baseline_map:
@@ -1884,8 +2342,18 @@ def run_lint(
                 broken_unexempt += 1
             return
 
+        if decoded.casefold() in unsafe_wiki_keys:
+            link_unsafe += 1
+            return
         cands = sorted(set(by_stem.get(decoded.casefold(), []) + by_name.get(decoded.casefold(), [])))
         if len(cands) == 1:
+            st, err = _check_chain_links_and_stat(root_resolved, cands[0])
+            if err == "UNSAFE_LINK_DETECTED" or (err is None and st is not None and stat.S_ISREG(st.st_mode) and st.st_nlink != 1):
+                link_unsafe += 1
+            elif err == "PATH_ESCAPE":
+                link_escaped += 1
+            elif err is not None or st is None:
+                link_unreadable += 1
             return
         if len(cands) > 1:
             bkey = (src_rel, target, "AMBIGUOUS_WIKILINK")
@@ -1894,6 +2362,9 @@ def run_lint(
                 ambig_exempt += 1
             else:
                 ambig_unexempt += 1
+            return
+        if wiki_unreadable_dirs > 0:
+            link_unreadable += 1
             return
         bkey = (src_rel, target, "BROKEN_LINK")
         if baseline_map is not None and bkey in baseline_map:
@@ -1951,7 +2422,7 @@ def run_lint(
     checks.append(links_chk)
 
     # 5. releases.chain (B03)
-    checks.append(_check_releases_chain(active_projects, doc_texts, today_dt))
+    checks.append(_check_releases_chain(root_resolved, active_projects, doc_texts, today_dt))
 
     # 6. temp_cards.due (B08)
     checks.append(_check_temp_cards(root_resolved, active_projects, doc_texts, today_dt))
@@ -2013,7 +2484,7 @@ def _finalize_lint(
             return _arg_fail(out_err or "INVALID_OUTPUT_PATH")
 
     if target_path is not None:
-        ok, w_err = _publish_verified_report(target_path, report, started_at=started_at)
+        ok, w_err, rb_info = _publish_verified_report(target_path, report, started_at=started_at)
         if not ok:
             return {
                 "schema_version": LINT_SCHEMA_VERSION,
@@ -2022,6 +2493,7 @@ def _finalize_lint(
                 "status": UNKNOWN,
                 "reason": w_err or "REPORT_WRITE_FAILED",
                 "exit_code": 1,
+                **rb_info,
             }, 1
 
     if gate:
