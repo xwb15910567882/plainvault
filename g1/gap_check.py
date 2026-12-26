@@ -34,12 +34,6 @@ else:
 V = re.compile(r"(?<![A-Za-z0-9])V\d+(?:\.\d+){1,5}(?!\d|\.\d)", re.I)
 HEAD = re.compile(r"^(?:\*\*现行(?:接力|依据)(?:（[^*\r\n]{1,40}）)?｜|- \*\*现行依据\*\*[：:])")
 LINK = re.compile(r"\[([^\]\r\n]+)\]\((?:<([^<>\r\n]+)>|([^()\r\n]+))\)")
-_INDEX_LINK_RE = re.compile(
-    r"\[([^\]\r\n]*)\]\((?:<([^<>\r\n]+)>(?:[ \t]+(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|\([^()\r\n]*\)))?|([^()\r\n]+))\)"
-)
-_OPTIONAL_TITLE_RE = re.compile(
-    r"^(.*?)[ \t]+(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|\([^()\r\n]*\))[ \t]*$"
-)
 PROJECT = r"\]\(<?{folder}/([^/\\<>()\r\n]+)/README\.md>?\)"
 ID = re.compile(r"^Sentinel_[A-Za-z0-9_-]{6,100}$")
 COMMUNITY_ID = re.compile(r"D-[0-9]{3,8}")
@@ -97,6 +91,115 @@ def _validate_vault_layout(v: Path, canon_layout: str, expected_folder: str, ind
     require(found_key == exp_key, f"LAYOUT_MISMATCH: 请求布局 {canon_layout} 需要 {expected_folder}，但检测到 {found[0]}")
 
 
+def _parse_optional_title(line: str, pos: int) -> tuple[bool, int]:
+    n = len(line)
+    close = line.find(")", pos)
+    fail_next = close + 1 if close != -1 else n
+    if pos >= n:
+        return False, fail_next
+    opener = line[pos]
+    if opener in ('"', "'"):
+        closer = opener
+    elif opener == "(":
+        closer = ")"
+    else:
+        return False, fail_next
+    k = pos + 1
+    while k < n:
+        ch = line[k]
+        if ch == "\\":
+            k += 2
+            continue
+        if opener == "(" and ch == "(":
+            return False, fail_next
+        if ch == closer:
+            break
+        k += 1
+    if k >= n or line[k] != closer:
+        return False, fail_next
+    r = k + 1
+    while r < n and line[r] in (" ", "\t"):
+        r += 1
+    if r < n and line[r] == ")":
+        return True, r + 1
+    end_close = line.find(")", r)
+    return False, end_close + 1 if end_close != -1 else n
+
+
+def _iter_index_links(line: str) -> list[tuple[str, bool]]:
+    out: list[tuple[str, bool]] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        rb = line.find("](", i)
+        if rb == -1:
+            break
+        if "[" not in line[i:rb]:
+            i = rb + 2
+            continue
+        p = rb + 2
+        while p < n and line[p] in (" ", "\t"):
+            p += 1
+        if p >= n:
+            break
+        if line[p] == "<":
+            k = p + 1
+            gt = -1
+            while k < n:
+                ch = line[k]
+                if ch == "<":
+                    break
+                if ch == ">":
+                    gt = k
+                    break
+                k += 1
+            if gt == -1:
+                end_i = line.find(")", p + 1)
+                raw_dest = line[p + 1 : end_i if end_i != -1 else n].strip()
+                out.append((raw_dest, True))
+                i = end_i + 1 if end_i != -1 else n
+                continue
+            dest = line[p + 1 : gt].strip()
+            after = gt + 1
+        else:
+            k = p
+            depth = 0
+            while k < n:
+                ch = line[k]
+                if ch in (" ", "\t"):
+                    break
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                k += 1
+            if depth != 0:
+                end_i = line.find(")", p)
+                raw_dest = line[p : end_i if end_i != -1 else n].strip()
+                out.append((raw_dest, True))
+                i = end_i + 1 if end_i != -1 else n
+                continue
+            dest = line[p:k]
+            after = k
+        q = after
+        while q < n and line[q] in (" ", "\t"):
+            q += 1
+        if q < n and line[q] == ")":
+            out.append((dest, False))
+            i = q + 1
+        elif q < n and q > after:
+            ok_title, next_i = _parse_optional_title(line, q)
+            out.append((dest, not ok_title))
+            i = next_i
+        else:
+            close = line.find(")", q)
+            out.append((dest, True))
+            i = close + 1 if close != -1 else n
+    return out
+
+
 def parse_registered_projects(index_text: str, expected_folder: str) -> list[str]:
     """Single normalized non-fence Markdown link pass for layout validation and split project extraction."""
     targets = {name.casefold() if os.name == "nt" else name: name for name in _ALL_PROJECT_ROOTS}
@@ -116,13 +219,7 @@ def parse_registered_projects(index_text: str, expected_folder: str) -> list[str
             if marker[0] != "`" or "`" not in info:
                 fence = marker
                 continue
-        for _label, a, b in _INDEX_LINK_RE.findall(raw_line):
-            if a:
-                raw_t = a.strip()
-            else:
-                plain = b.strip()
-                m_title = _OPTIONAL_TITLE_RE.match(plain)
-                raw_t = m_title.group(1).strip() if m_title else plain
+        for raw_t, malformed in _iter_index_links(raw_line):
             cleaned = raw_t.split("#", 1)[0].split("?", 1)[0].strip().replace("%20", " ")
             if not cleaned or cleaned.startswith("#"):
                 continue
@@ -143,7 +240,8 @@ def parse_registered_projects(index_text: str, expected_folder: str) -> list[str
                 require(False, f"INDEX_LAYOUT_MISMATCH: AI-INDEX.md 指向非当前布局目录 {seg0}")
             if seg0_key == exp_key:
                 if (
-                    len(parts) == 3
+                    not malformed
+                    and len(parts) == 3
                     and parts[2] == "README.md"
                     and parts[1]
                     and '"' not in cleaned
@@ -152,7 +250,7 @@ def parse_registered_projects(index_text: str, expected_folder: str) -> list[str
                     if parts[1] not in seen:
                         seen.add(parts[1])
                         names.append(parts[1])
-                elif "readme.md" in parts[-1].casefold() or '"' in cleaned or "'" in cleaned:
+                elif malformed or "readme.md" in parts[-1].casefold() or '"' in cleaned or "'" in cleaned:
                     require(False, "INDEX_PROJECT_LINK_UNRECOGNIZED: AI-INDEX.md 包含无法可靠解析的项目入口链接")
     return names
 
