@@ -8,9 +8,14 @@ import re
 import sys
 from datetime import datetime
 
+from .archive import MAX_BFS_HOPS, run_archive_old, run_archive_plan
 from .brief import run_brief_compare, run_brief_confirm, run_brief_show, run_brief_sync
 from .doctor import run_doctor
 from .governance import run_check_skills, run_conflicts, run_init, run_triage_preview
+from .layout import REQUESTED_LAYOUTS
+from .locks import run_check_locks
+from .profile import run_read_user
+from .reader import MAX_OUTPUT_BYTES, MAX_SEARCH_HITS, MAX_SNIPPET_CHARS, run_outline, run_read_section, run_search
 from .restore import run_verify_restore
 from .safe_io import run_safe_write
 
@@ -107,6 +112,60 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--expected-sha256", help="Expected 64-hex SHA-256 of the current target (required with --apply)")
     sw.add_argument("--expected-source-sha256", help="Expected 64-hex SHA-256 of the approved source (required with --apply)")
     sw.add_argument("--apply", action="store_true", help="Apply write after precheck and exclusive backup")
+
+    ru = sub.add_parser("read-user", help="Read approved L1 heading map or exact L1 section from USER.md")
+    ru.add_argument("--root", required=True, help="Explicit vault root directory")
+    ru.add_argument("--section", help="Exact approved L1 heading title")
+    ru.add_argument("--layout", choices=REQUESTED_LAYOUTS, default="auto")
+    ru.add_argument("--legacy-only", action="store_true")
+
+    ol = sub.add_parser("outline", help="Show Markdown heading outline for an active project file")
+    ol.add_argument("--root", required=True, help="Explicit vault root directory")
+    ol.add_argument("--project", required=True, help="Single-segment registered active project id")
+    ol.add_argument("--file", dest="file_rel", required=True, help="Vault-relative file path within the project")
+    ol.add_argument("--layout", choices=REQUESTED_LAYOUTS, default="auto")
+    ol.add_argument("--legacy-only", action="store_true")
+
+    rs = sub.add_parser("read-section", help="Read one Markdown section by exact heading match")
+    rs.add_argument("--root", required=True, help="Explicit vault root directory")
+    rs.add_argument("--project", required=True, help="Single-segment registered active project id")
+    rs.add_argument("--file", dest="file_rel", required=True, help="Vault-relative file path within the project")
+    rs.add_argument("--heading", required=True, help="Exact heading title (no prefix fallback)")
+    rs.add_argument("--max-output-bytes", type=int, default=MAX_OUTPUT_BYTES)
+    rs.add_argument("--layout", choices=REQUESTED_LAYOUTS, default="auto")
+    rs.add_argument("--legacy-only", action="store_true")
+
+    sr = sub.add_parser("search", help="Bounded literal search inside one active registered project")
+    sr.add_argument("--root", required=True, help="Explicit vault root directory")
+    sr.add_argument("--project", required=True, help="Single-segment registered active project id")
+    sr.add_argument("--query", required=True, help="Literal search query")
+    sr.add_argument("--max-hits", type=int, default=MAX_SEARCH_HITS)
+    sr.add_argument("--max-snippet-chars", type=int, default=MAX_SNIPPET_CHARS)
+    sr.add_argument("--layout", choices=REQUESTED_LAYOUTS, default="auto")
+    sr.add_argument("--legacy-only", action="store_true")
+
+    ao = sub.add_parser("archive-old", help="Preview or move one approved non-final, unreferenced file")
+    ao.add_argument("--root", required=True, help="Explicit vault root directory")
+    ao.add_argument("--target", required=True, help="Vault-relative target file path")
+    ao.add_argument("--dest-dir", help="Optional vault-relative destination directory")
+    ao.add_argument("--backup-dir", help="External backup directory (required with --apply)")
+    ao.add_argument("--expected-sha256", help="Expected 64-hex SHA-256 of the target (required with --apply)")
+    ao.add_argument("--apply", action="store_true", help="Move the single approved file with receipt")
+    ao.add_argument("--layout", choices=REQUESTED_LAYOUTS, default="auto")
+    ao.add_argument("--legacy-only", action="store_true")
+
+    ap = sub.add_parser("archive-plan", help="Read-only cold archive inventory written outside the vault")
+    ap.add_argument("--root", required=True, help="Explicit vault root directory")
+    ap.add_argument("--archive-root", required=True, help="Vault-relative directory to inventory")
+    ap.add_argument("--out", required=True, help="External JSON plan output path (never overwrites)")
+    ap.add_argument("--today", help="Explicit YYYY-MM-DD date for age calculation")
+    ap.add_argument("--media-id", help="Independent physical media identifier")
+    ap.add_argument("--copy-verified", action="store_true", help="Confirm independent copy verification")
+    ap.add_argument("--layout", choices=REQUESTED_LAYOUTS, default="auto")
+    ap.add_argument("--legacy-only", action="store_true")
+
+    cl = sub.add_parser("check-locks", help="Read-only Windows process presence precheck")
+    cl.add_argument("--json", action="store_true", help="Emit JSON summary (default output is JSON)")
 
     return parser
 
@@ -207,6 +266,97 @@ def main(argv: list[str] | None = None) -> int:
             expected_source_sha256=args.expected_source_sha256,
             apply=args.apply,
         )
+        _emit(payload)
+        return code
+
+    if args.command == "read-user":
+        payload, code = run_read_user(
+            args.root,
+            section=args.section,
+            requested_layout=args.layout,
+            legacy_only=args.legacy_only,
+        )
+        _emit(payload)
+        return code
+
+    if args.command == "outline":
+        payload, code = run_outline(
+            args.root,
+            args.project,
+            args.file_rel,
+            requested_layout=args.layout,
+            legacy_only=args.legacy_only,
+        )
+        _emit(payload)
+        return code
+
+    if args.command == "read-section":
+        if args.max_output_bytes < 1:
+            return _emit_arg_error("INVALID_MAX_OUTPUT_BYTES")
+        payload, code = run_read_section(
+            args.root,
+            args.project,
+            args.file_rel,
+            args.heading,
+            max_output_bytes=args.max_output_bytes,
+            requested_layout=args.layout,
+            legacy_only=args.legacy_only,
+        )
+        _emit(payload)
+        return code
+
+    if args.command == "search":
+        if args.max_hits < 1 or args.max_snippet_chars < 20:
+            return _emit_arg_error("INVALID_SEARCH_LIMITS")
+        payload, code = run_search(
+            args.root,
+            args.project,
+            args.query,
+            max_hits=args.max_hits,
+            max_snippet_chars=args.max_snippet_chars,
+            requested_layout=args.layout,
+            legacy_only=args.legacy_only,
+        )
+        _emit(payload)
+        return code
+
+    if args.command == "archive-old":
+        if args.expected_sha256 is not None and not _REV64_RE.fullmatch(args.expected_sha256.strip().upper()):
+            return _emit_arg_error("INVALID_EXPECTED_SHA256")
+        if args.apply and args.expected_sha256 is None:
+            return _emit_arg_error("EXPECTED_SHA256_REQUIRED")
+        if args.apply and not args.backup_dir:
+            return _emit_arg_error("BACKUP_DIR_REQUIRED")
+        payload, code = run_archive_old(
+            args.root,
+            args.target,
+            dest_dir_rel=args.dest_dir,
+            backup_dir_str=args.backup_dir,
+            expected_sha256=args.expected_sha256,
+            apply=args.apply,
+            requested_layout=args.layout,
+            legacy_only=args.legacy_only,
+        )
+        _emit(payload)
+        return code
+
+    if args.command == "archive-plan":
+        payload, code = run_archive_plan(
+            args.root,
+            args.archive_root,
+            args.out,
+            today_str=args.today,
+            media_id=args.media_id,
+            copy_verified=args.copy_verified,
+            requested_layout=args.layout,
+            legacy_only=args.legacy_only,
+        )
+        _emit(payload)
+        return code
+
+    if args.command == "check-locks":
+        _ = MAX_BFS_HOPS  # keep module reference explicit
+        payload, code = run_check_locks()
         _emit(payload)
         return code
 

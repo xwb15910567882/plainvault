@@ -7,9 +7,8 @@ Contract rules:
 - Actual content reads beyond `AI-INDEX.md` and writes/migrations belong to P4a/P2b/P3.
 
 Stage boundary:
-- P2a real-disk probing is strictly limited to synthetic verification. Until P4a wires
-  shared restricted reads, hardlink rejection (`st_nlink > 1`), and post-walk secondary
-  checks, this module MUST NOT be used to operate on a real vault.
+- `AI-INDEX.md` reads are wired through P4a `ops.safe_io.read_restricted_bytes`
+  (component-wise link checks, hardlink rejection, and post-resolve zone verification).
 - When `AI-INDEX.md` is absent, `detect_layout` reports layout recognition only
   (`index_present=False`, `entry_ready=False`, `reason="OK_LAYOUT_ONLY_INDEX_MISSING"`,
   diagnostic `INDEX_MISSING`). Absence is NOT a valid empty registration, and callers
@@ -25,10 +24,10 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from . import (
+    DEFAULT_GENERAL_READ_ZONES,
     FAIL,
     PASS,
     UNKNOWN,
-    check_no_links_up_to,
     has_control_chars,
     is_reparse_or_link,
     is_unc_or_device_path,
@@ -36,6 +35,7 @@ from . import (
     strip_link_target,
     validate_safe_dir,
 )
+from .safe_io import read_restricted_bytes
 
 LAYOUT_LEGACY = "legacy-public"
 LAYOUT_CLASSIC = "classic"
@@ -630,18 +630,13 @@ def detect_layout(
         )
 
     projects: list[dict[str, object]] = []
-    index_path = root / "AI-INDEX.md"
-    link_err = check_no_links_up_to(root, index_path)
-    if link_err is not None:
-        return _make_result(FAIL, link_err, layout=detected, diagnostics=diagnostics)
-    try:
-        st_idx = os.lstat(index_path)
-    except FileNotFoundError:
-        st_idx = None
-    except OSError:
-        return _make_result(UNKNOWN, "UNREADABLE_INDEX", layout=detected, diagnostics=diagnostics)
-
-    if st_idx is None:
+    idx_raw, _idx_rel, idx_err = read_restricted_bytes(
+        root,
+        "AI-INDEX.md",
+        allowed_zones=DEFAULT_GENERAL_READ_ZONES,
+        max_bytes=_MAX_INDEX_BYTES,
+    )
+    if idx_err == "FILE_MISSING":
         diagnostics.append({"code": "INDEX_MISSING", "detail": "layout_recognized_only_index_absent"})
         return _make_result(
             PASS,
@@ -652,13 +647,44 @@ def detect_layout(
             projects=[],
             diagnostics=diagnostics,
         )
-
-    if not stat.S_ISREG(st_idx.st_mode) or st_idx.st_size > _MAX_INDEX_BYTES:
-        return _make_result(FAIL, "INVALID_INDEX", layout=detected, index_present=True, diagnostics=diagnostics)
+    if idx_err in ("UNSAFE_LINK_DETECTED", "HARDLINK_DETECTED", "PATH_ESCAPE"):
+        return _make_result(
+            FAIL,
+            idx_err,
+            layout=detected,
+            index_present=True,
+            entry_ready=False,
+            diagnostics=diagnostics,
+        )
+    if idx_err in ("UNSAFE_FILE_TYPE", "FILE_TOO_LARGE"):
+        return _make_result(
+            FAIL,
+            "INVALID_INDEX",
+            layout=detected,
+            index_present=True,
+            entry_ready=False,
+            diagnostics=diagnostics,
+        )
+    if idx_err is not None or idx_raw is None:
+        return _make_result(
+            UNKNOWN,
+            "UNREADABLE_INDEX",
+            layout=detected,
+            index_present=True,
+            entry_ready=False,
+            diagnostics=diagnostics,
+        )
     try:
-        idx_text = index_path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError):
-        return _make_result(UNKNOWN, "UNREADABLE_INDEX", layout=detected, index_present=True, diagnostics=diagnostics)
+        idx_text = idx_raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return _make_result(
+            UNKNOWN,
+            "UNREADABLE_INDEX",
+            layout=detected,
+            index_present=True,
+            entry_ready=False,
+            diagnostics=diagnostics,
+        )
     projects, idx_diags = parse_index_projects(idx_text, detected)
     diagnostics.extend(idx_diags)
     if any(d.get("code") == "INDEX_LAYOUT_MISMATCH" for d in idx_diags):

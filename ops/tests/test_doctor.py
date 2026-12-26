@@ -73,16 +73,24 @@ def _assert_static_offline_imports(source: str, filename: str) -> None:
     for token in forbidden_tokens:
         if token in source:
             raise AssertionError(f"{token} found in {filename}")
+    if filename == "locks.py":
+        for bad_win in ("TerminateProcess", "OpenProcess", "ShellExecute", "CreateProcess", "WinExec"):
+            if bad_win in source:
+                raise AssertionError(f"{bad_win} found in {filename}")
     tree = ast.parse(source, filename=filename)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
+                if top == "ctypes" and filename == "locks.py":
+                    continue
                 if top in forbidden_imports:
                     raise AssertionError(f"{top} imported in {filename}")
         elif isinstance(node, ast.ImportFrom) and node.module:
             top = node.module.split(".")[0]
             if node.module == "urllib.parse" and all(a.name == "unquote" and a.asname is None for a in node.names):
+                continue
+            if top == "ctypes" and filename == "locks.py":
                 continue
             if top in forbidden_imports:
                 raise AssertionError(f"{node.module} imported in {filename}")
@@ -444,11 +452,13 @@ class DoctorTests(unittest.TestCase):
         for py in OPS_DIR.glob("*.py"):
             _assert_static_offline_imports(py.read_text(encoding="utf-8"), py.name)
 
-        # Negative counterexamples ensure urllib exemption stays minimal.
+        # Negative counterexamples ensure urllib and ctypes exemptions stay minimal.
         with self.assertRaises(AssertionError):
             _assert_static_offline_imports("import urllib.request\n", "fake.py")
         with self.assertRaises(AssertionError):
             _assert_static_offline_imports("from urllib.request import urlopen\n", "fake.py")
+        with self.assertRaises(AssertionError):
+            _assert_static_offline_imports("import ctypes\n", "fake.py")
 
 
 if __name__ == "__main__":

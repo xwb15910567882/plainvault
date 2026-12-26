@@ -509,6 +509,20 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(len(res["projects"]), 1, pname)
             self.assertEqual(res["projects"][0]["current"], "projects/p/CURRENT.md", pname)
 
+    def test_index_hardlink_rejected(self) -> None:
+        v = self.work / "idx-hardlink"
+        (v / "projects").mkdir(parents=True)
+        idx = v / "AI-INDEX.md"
+        idx.write_text("# 索引\n", encoding="utf-8")
+        hl = v / "AI-INDEX-hardlink.md"
+        os.link(idx, hl)
+        self.addCleanup(lambda: hl.unlink() if hl.exists() else None)
+        res = detect_layout(str(v))
+        self.assertEqual(res["status"], FAIL)
+        self.assertEqual(res["reason"], "HARDLINK_DETECTED")
+        self.assertTrue(res["index_present"])
+        self.assertFalse(res["entry_ready"])
+
 
 if __name__ == "__main__":
     unittest.main()
