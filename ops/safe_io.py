@@ -562,10 +562,13 @@ def run_safe_write(
         _after_replace_before_readback_hook()
 
     first_bytes, first_id, first_err = _read_checked_regular_with_id(target_path, reject_hardlinks=True)
-    first_id_drift = (
-        published_identity is not None and first_id is not None and first_id != published_identity
-    )
-    if first_err is None and first_bytes == source_bytes and not first_id_drift:
+    if (
+        first_err is None
+        and first_bytes == source_bytes
+        and published_identity is not None
+        and first_id is not None
+        and first_id == published_identity
+    ):
         return {
             "schema": 1,
             "status": PASS,
@@ -576,6 +579,13 @@ def run_safe_write(
             "new_sha256": source_sha,
             "backup_name": backup_name,
         }, exit_code_for(PASS)
+
+    if first_err is None and first_bytes == source_bytes and (published_identity is None or first_id is None):
+        return _fail(
+            "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED",
+            state="WRITTEN_UNVERIFIED",
+            backup_name=backup_name,
+        )
 
     # First verification failed; perform an independent reread to classify ownership before rollback.
     recheck_bytes, recheck_id, recheck_err = _read_checked_regular_with_id(target_path, reject_hardlinks=True)

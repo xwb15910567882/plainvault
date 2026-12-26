@@ -799,7 +799,7 @@ class SafeIOTests(unittest.TestCase):
         safe_io._fsync_hook = _fail_excl
         own_target = self.ext_dir / "own-fsync-fail.md"
         ok2, err2 = write_new_exclusive(own_target, b"new content", temp_prefix="own")
-        self.assertEqual(ok2, False)
+        self.assertFalse(ok2)
         self.assertEqual(err2, "STAGING_FSYNC_FAILED")
         self.assertFalse(own_target.exists())
         self.assertEqual([p.name for p in self.ext_dir.iterdir() if p.name.startswith(".tmp-own-")], [])
@@ -896,6 +896,60 @@ class SafeIOTests(unittest.TestCase):
         self.assertEqual(p_rb_unv["state"], "WRITTEN_UNVERIFIED")
         self.assertEqual(self.target_path.read_bytes(), self.source_bytes)
         self.assertEqual((self.backup_dir / str(p_rb_unv["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
+
+    def test_p4a_fix1_first_verify_unverifiable_identity_never_reports_verified(self) -> None:
+        orig_sha = sha256_bytes(self.original_bytes)
+        src_sha = sha256_bytes(self.source_bytes)
+
+        # Case 1: _file_identity always None, real byte reads succeed -> WRITTEN_UNVERIFIED (no rollback)
+        with mock.patch.object(safe_io, "_file_identity", return_value=None):
+            p1, c1 = run_safe_write(
+                str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+                expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+            )
+        self.assertEqual(c1, 1)
+        self.assertEqual(p1["reason"], "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED")
+        self.assertEqual(p1["state"], "WRITTEN_UNVERIFIED")
+        self.assertEqual(self.target_path.read_bytes(), self.source_bytes)
+        self.assertEqual((self.backup_dir / str(p1["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
+
+        # Case 2: staging identity valid, post-replace identity None, real byte reads succeed -> WRITTEN_UNVERIFIED
+        self.target_path.write_bytes(self.original_bytes)
+        orig_file_id = safe_io._file_identity
+        after_replace = {"active": False}
+
+        def _drop_after_replace(st: os.stat_result) -> tuple[int, int] | None:
+            if after_replace["active"]:
+                return None
+            return orig_file_id(st)
+
+        safe_io._after_replace_before_readback_hook = lambda: after_replace.__setitem__("active", True)
+        with mock.patch.object(safe_io, "_file_identity", _drop_after_replace):
+            p2, c2 = run_safe_write(
+                str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+                expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+            )
+        self.assertEqual(c2, 1)
+        self.assertEqual(p2["reason"], "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED")
+        self.assertEqual(p2["state"], "WRITTEN_UNVERIFIED")
+        self.assertEqual(self.target_path.read_bytes(), self.source_bytes)
+        self.assertEqual((self.backup_dir / str(p2["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
+
+        # Control: valid identity and matching bytes -> APPLIED / WRITTEN_VERIFIED
+        self.target_path.write_bytes(self.original_bytes)
+        safe_io._after_replace_before_readback_hook = None
+        p_ok, c_ok = run_safe_write(
+            str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+            expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+        )
+        self.assertEqual(c_ok, 0)
+        self.assertEqual(p_ok["reason"], "APPLIED")
+        self.assertEqual(p_ok["state"], "WRITTEN_VERIFIED")
+        self.assertEqual(self.target_path.read_bytes(), self.source_bytes)
+        self.assertEqual((self.backup_dir / str(p_ok["backup_name"])).read_bytes(), self.original_bytes)
         self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
 
 
