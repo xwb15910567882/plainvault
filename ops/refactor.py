@@ -42,6 +42,7 @@ from . import (
     is_within_root,
     validate_safe_dir,
     validate_safe_file,
+    validate_vault_relative_path,
 )
 from .layout import (
     HIDDEN_DIRS,
@@ -198,6 +199,64 @@ def _write_json_atomic(target: Path, payload: dict[str, object]) -> tuple[bool, 
     return True, None
 
 
+def _safe_rel_path(base: Path, rel: str) -> tuple[Path | None, str | None]:
+    """Validate a relative path lexically and component-by-component without following links."""
+    rel_path, rel_err = validate_vault_relative_path(rel)
+    if rel_err is not None or rel_path is None:
+        return None, rel_err or "PATH_ESCAPE"
+    cursor = base
+    for idx, seg in enumerate(rel_path.parts):
+        cursor = cursor / seg
+        is_last = idx == len(rel_path.parts) - 1
+        if is_reparse_or_link(cursor):
+            return None, "UNSAFE_LINK_DETECTED"
+        try:
+            st = os.lstat(cursor)
+        except FileNotFoundError:
+            full = base.joinpath(*rel_path.parts)
+            if not is_within_root(base, full):
+                return None, "PATH_ESCAPE"
+            return full, None
+        except OSError:
+            return None, "UNREADABLE_FILE"
+        if stat.S_ISLNK(st.st_mode):
+            return None, "UNSAFE_LINK_DETECTED"
+        if not is_last and not stat.S_ISDIR(st.st_mode):
+            return None, "NOT_A_DIRECTORY"
+    if not is_within_root(base, cursor):
+        return None, "PATH_ESCAPE"
+    return cursor, None
+
+
+def _safe_existing_backup_dir(backup_dir: Path, batch_id: str) -> tuple[Path | None, str | None]:
+    """Validate `backup_dir / batch_id` safely without following links."""
+    rel_path, rel_err = validate_vault_relative_path(batch_id)
+    if rel_err is not None or rel_path is None or len(rel_path.parts) != 1:
+        return None, "INVALID_BATCH_ID"
+    bpath, b_err = _safe_rel_path(backup_dir, batch_id)
+    if b_err is not None or bpath is None:
+        return None, b_err or "UNSAFE_BACKUP_DIR"
+    st, st_err = _stat_no_follow(bpath)
+    if st_err == "FILE_MISSING":
+        return None, "BACKUP_MISSING"
+    if st_err is not None or st is None:
+        return None, st_err or "UNSAFE_BACKUP_DIR"
+    if not stat.S_ISDIR(st.st_mode):
+        return None, "UNSAFE_BACKUP_DIR"
+    return bpath, None
+
+
+def _is_hidden_rel_path(rel_posix: str) -> bool:
+    return any(seg.startswith(".") for seg in rel_posix.split("/") if seg)
+
+
+def apply_known_template_field_conversions(old_rel: str, text: str, source_layout: str) -> str:
+    """Apply shared known template field path conversions (used by both init and migrate)."""
+    if source_layout == LAYOUT_LEGACY and old_rel.casefold() == "templates/personal-change.md":
+        return text.replace("vault/personal/USER.md", "vault/01-Profile-个人档案/USER.md")
+    return text
+
+
 def _write_json_exclusive(target: Path, payload: dict[str, object]) -> tuple[bool, str | None]:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False).encode("utf-8") + b"\n"
     return write_new_exclusive(target, raw, temp_prefix="plan")
@@ -309,6 +368,8 @@ def _rewrite_link_line(
     old_rel: str,
     new_rel: str,
     move_map_folded: dict[str, str],
+    *,
+    dir_mapper: Callable[[str], str] | None = None,
 ) -> tuple[str, int]:
     """Rewrite inline Markdown links on one non-fenced line, skipping inline code spans."""
     old_dir = posixpath.dirname(old_rel)
@@ -395,6 +456,7 @@ def _rewrite_link_line(
                             and not _EXTERNAL_SCHEME_RE.match(path_part)
                             and ":" not in path_part
                         ):
+                            had_trailing_slash = path_part.endswith("/")
                             decoded_path = unquote(path_part)
                             if (
                                 decoded_path
@@ -409,9 +471,17 @@ def _rewrite_link_line(
                                     old_target_rel not in (".", "..")
                                     and not old_target_rel.startswith("../")
                                 ):
-                                    new_target_rel = move_map_folded.get(old_target_rel.casefold(), old_target_rel)
+                                    mapped = move_map_folded.get(old_target_rel.casefold())
+                                    if mapped is not None:
+                                        new_target_rel = mapped
+                                    elif dir_mapper is not None:
+                                        new_target_rel = dir_mapper(old_target_rel)
+                                    else:
+                                        new_target_rel = old_target_rel
                                     if new_target_rel != old_target_rel or new_dir != old_dir:
                                         new_rel_path = posixpath.relpath(new_target_rel, new_dir or ".")
+                                        if had_trailing_slash and not new_rel_path.endswith("/"):
+                                            new_rel_path += "/"
                                         if "%20" in path_part:
                                             new_rel_path = new_rel_path.replace(" ", "%20")
                                         new_dest = new_rel_path + suffix
@@ -432,11 +502,110 @@ def _rewrite_link_line(
     return "".join(out), rewritten
 
 
+def _extract_vault_local_link_targets(text: str, file_rel: str) -> list[str]:
+    """Extract normalized vault-relative targets of inline Markdown links (skipping fences & code)."""
+    base_dir = posixpath.dirname(file_rel)
+    targets: list[str] = []
+    active_fence: tuple[str, int] | None = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if active_fence is not None:
+            fc, fl = active_fence
+            if re.match(rf"^{re.escape(fc)}{{{fl},}}\s*$", stripped):
+                active_fence = None
+            continue
+        m_fence = _FENCE_OPEN_RE.match(stripped)
+        if m_fence:
+            marker, info = m_fence.group(1), m_fence.group(2)
+            if marker[0] != "`" or "`" not in info:
+                active_fence = (marker[0], len(marker))
+                continue
+        n = len(raw_line)
+        i = 0
+        while i < n:
+            ch = raw_line[i]
+            if ch == "`":
+                j = i
+                while j < n and raw_line[j] == "`":
+                    j += 1
+                tick_len = j - i
+                k = j
+                close_end = -1
+                while k < n:
+                    if raw_line[k] != "`":
+                        k += 1
+                        continue
+                    m = k
+                    while m < n and raw_line[m] == "`":
+                        m += 1
+                    if m - k == tick_len:
+                        close_end = m
+                        break
+                    k = m
+                i = close_end if close_end != -1 else j
+                continue
+            if ch == "[" and (i == 0 or raw_line[i - 1] != "!"):
+                rb = raw_line.find("]", i + 1)
+                if rb != -1 and rb + 1 < n and raw_line[rb + 1] == "(" and "`" not in raw_line[i + 1 : rb]:
+                    pos = rb + 2
+                    depth = 1
+                    in_quote = ""
+                    in_angle = False
+                    rp = -1
+                    while pos < n:
+                        c = raw_line[pos]
+                        if in_quote:
+                            if c == "\\":
+                                pos += 2
+                                continue
+                            if c == in_quote:
+                                in_quote = ""
+                        elif in_angle:
+                            if c == ">":
+                                in_angle = False
+                        else:
+                            if c == "<" and raw_line[rb + 2 : pos].strip() == "":
+                                in_angle = True
+                            elif c in ('"', "'"):
+                                in_quote = c
+                            elif c == "(":
+                                depth += 1
+                            elif c == ")":
+                                depth -= 1
+                                if depth == 0:
+                                    rp = pos
+                                    break
+                        pos += 1
+                    if rp != -1:
+                        parsed = _split_dest_and_title(raw_line[rb + 2 : rp])
+                        if parsed is not None:
+                            _lead, dest, _tail, _angled, _unused = parsed
+                            path_part, _suffix = _split_path_and_suffix(dest)
+                            if (
+                                path_part
+                                and not path_part.startswith(("#", "/", "\\"))
+                                and "\\" not in path_part
+                                and not _EXTERNAL_SCHEME_RE.match(path_part)
+                                and ":" not in path_part
+                            ):
+                                decoded = unquote(path_part)
+                                if decoded and "\\" not in decoded and ":" not in decoded and not decoded.startswith("/"):
+                                    resolved = posixpath.normpath(posixpath.join(base_dir, decoded) if base_dir else decoded)
+                                    if resolved not in (".", "..") and not resolved.startswith("../"):
+                                        targets.append(resolved)
+                        i = rp + 1
+                        continue
+            i += 1
+    return targets
+
+
 def rewrite_markdown_links_for_move(
     text: str,
     old_rel: str,
     new_rel: str,
     move_map_folded: dict[str, str],
+    *,
+    dir_mapper: Callable[[str], str] | None = None,
 ) -> tuple[str, int]:
     """Rewrite relative Markdown links in an active entry file preserving fences & formatting."""
     lines = text.splitlines(keepends=True)
@@ -458,7 +627,7 @@ def rewrite_markdown_links_for_move(
                 active_fence = (marker[0], len(marker))
                 out.append(raw_line)
                 continue
-        new_line, count = _rewrite_link_line(raw_line, old_rel, new_rel, move_map_folded)
+        new_line, count = _rewrite_link_line(raw_line, old_rel, new_rel, move_map_folded, dir_mapper=dir_mapper)
         total += count
         out.append(new_line)
     return "".join(out), total
@@ -621,6 +790,9 @@ def _build_plan_core(
 
     ignored_hidden_dirs: list[str] = []
     legacy_roots_present: list[str] = []
+    legacy_roots_blocked: list[dict[str, str]] = []
+    blocked_roots_set: set[str] = set()
+    retirable_dirs_set: set[str] = set()
     discovered_files: list[tuple[Path, str]] = []
     conflicts: list[dict[str, object]] = []
 
@@ -645,6 +817,7 @@ def _build_plan_core(
         if stat.S_ISDIR(st.st_mode):
             if ename.casefold() in legacy_keys:
                 legacy_roots_present.append(ename)
+                retirable_dirs_set.add(ename)
                 stack = [ep]
                 while stack:
                     cur = stack.pop()
@@ -656,8 +829,15 @@ def _build_plan_core(
                     for se in sub_entries:
                         sp = Path(se.path)
                         rel_p = sp.relative_to(root).as_posix()
-                        if se.name in _IGNORED_TOP_DIRS:
+                        if se.name.startswith(".") or se.name in _IGNORED_TOP_DIRS:
                             ignored_hidden_dirs.append(rel_p)
+                            if ename not in blocked_roots_set:
+                                blocked_roots_set.add(ename)
+                                legacy_roots_blocked.append({
+                                    "root": ename,
+                                    "reason": "HIDDEN_ENTRY_UNDER_LEGACY_ROOT",
+                                    "path": rel_p,
+                                })
                             continue
                         sst, s_err = _stat_no_follow(sp)
                         if s_err == "UNSAFE_LINK_DETECTED":
@@ -667,6 +847,7 @@ def _build_plan_core(
                             conflicts.append({"code": "UNREADABLE_ENTRY", "path": rel_p})
                             continue
                         if stat.S_ISDIR(sst.st_mode):
+                            retirable_dirs_set.add(rel_p)
                             stack.append(sp)
                         elif stat.S_ISREG(sst.st_mode):
                             if sst.st_nlink > 1:
@@ -688,11 +869,18 @@ def _build_plan_core(
     move_map_folded: dict[str, str] = {}
     mapped_entries: list[tuple[Path, str, str]] = []
     dest_seen_folded: dict[str, str] = {}
+    post_files_folded: set[str] = set()
+    post_dirs_folded: set[str] = {d.casefold() for d in V2_ROOTS.values()}
 
     for fp, old_rel in discovered_files:
         new_rel = map_legacy_rel_to_v2(old_rel, src_layout)
         move_map_folded[old_rel.casefold()] = new_rel
         mapped_entries.append((fp, old_rel, new_rel))
+        post_files_folded.add(new_rel.casefold())
+        cur_anc = posixpath.dirname(new_rel)
+        while cur_anc and cur_anc not in (".", "/"):
+            post_dirs_folded.add(cur_anc.casefold())
+            cur_anc = posixpath.dirname(cur_anc)
         dest_key = new_rel.casefold()
         if dest_key in dest_seen_folded:
             conflicts.append({
@@ -709,6 +897,18 @@ def _build_plan_core(
                 conflicts.append({"code": "PATH_TOO_LONG", "old_rel": old_rel, "new_rel": new_rel})
             if dest_abs.exists() or is_reparse_or_link(dest_abs):
                 conflicts.append({"code": "DESTINATION_ALREADY_EXISTS", "old_rel": old_rel, "new_rel": new_rel})
+
+    for old_d in retirable_dirs_set:
+        if old_d.casefold() in legacy_keys:
+            mapped_d = map_legacy_rel_to_v2(old_d, src_layout)
+            if mapped_d.casefold() != old_d.casefold():
+                post_dirs_folded.add(mapped_d.casefold())
+        else:
+            mapped_d = map_legacy_rel_to_v2(old_d, src_layout)
+            post_dirs_folded.add(mapped_d.casefold())
+
+    def _dir_mapper(rel_dir: str) -> str:
+        return map_legacy_rel_to_v2(rel_dir, src_layout)
 
     moves: list[dict[str, object]] = []
     rewrites: list[dict[str, object]] = []
@@ -771,23 +971,59 @@ def _build_plan_core(
             except UnicodeDecodeError:
                 continue
             has_bom = raw.startswith(b"\xef\xbb\xbf")
-            new_text, count = rewrite_markdown_links_for_move(text, old_rel, new_rel, move_map_folded)
-            if count > 0 and new_text != text:
+            after_links_text, link_count = rewrite_markdown_links_for_move(
+                text,
+                old_rel,
+                new_rel,
+                move_map_folded,
+                dir_mapper=_dir_mapper,
+            )
+            new_text = apply_known_template_field_conversions(old_rel, after_links_text, src_layout)
+            field_conv_count = 1 if new_text != after_links_text else 0
+
+            # §3.5: verify every previously-existing local link still resolves after rewrite.
+            old_targets = _extract_vault_local_link_targets(text, old_rel)
+            new_targets = _extract_vault_local_link_targets(new_text, new_rel)
+            if len(old_targets) == len(new_targets):
+                for old_t, new_t in zip(old_targets, new_targets):
+                    old_abs, old_p_err = _safe_rel_path(root, old_t)
+                    if old_p_err is not None or old_abs is None or not old_abs.exists():
+                        continue
+                    new_t_cf = new_t.casefold()
+                    if new_t_cf in post_files_folded or new_t_cf in post_dirs_folded:
+                        continue
+                    # Unmoved non-legacy path that exists on disk.
+                    top_seg = new_t.split("/", 1)[0].casefold()
+                    if top_seg not in legacy_keys:
+                        cand_u, u_err = _safe_rel_path(root, new_t)
+                        if u_err is None and cand_u is not None and cand_u.exists():
+                            continue
+                    conflicts.append({
+                        "code": "UNRESOLVED_REWRITTEN_LINK",
+                        "source": old_rel,
+                        "old_target": old_t,
+                        "new_target": new_t,
+                    })
+
+            if (link_count > 0 or field_conv_count > 0) and new_text != text:
                 new_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + new_text.encode("utf-8")
                 rewrites.append({
                     "old_rel": old_rel,
                     "target_rel": new_rel,
                     "before_sha256": before_sha,
                     "after_sha256": sha256_bytes(new_bytes),
-                    "rewritten_links": count,
+                    "rewritten_links": link_count,
+                    "field_conversions": field_conv_count,
                 })
                 rewrite_payloads[new_rel] = new_bytes
 
-    conflicts.sort(key=lambda item: (str(item.get("code", "")), str(item.get("old_rel", item.get("path", "")))))
+    conflicts.sort(key=lambda item: (str(item.get("code", "")), str(item.get("old_rel", item.get("source", item.get("path", ""))))))
     moves.sort(key=lambda item: str(item["old_rel"]))
     rewrites.sort(key=lambda item: str(item["target_rel"]))
     restricted_unapproved.sort(key=lambda item: str(item["old_rel"]))
     legacy_roots_present.sort()
+    legacy_roots_blocked.sort(key=lambda item: (item["root"], item["path"]))
+    retirable_dirs = sorted(d for d in retirable_dirs_set if not _is_hidden_rel_path(d))
     ignored_hidden_dirs.sort()
 
     apply_ready = not conflicts and not restricted_unapproved
@@ -799,6 +1035,8 @@ def _build_plan_core(
         "source_root_identity": _root_identity(root),
         "approve_restricted_move": bool(approve_restricted_move),
         "legacy_roots": legacy_roots_present,
+        "legacy_roots_blocked": legacy_roots_blocked,
+        "retirable_dirs": retirable_dirs,
         "ignored_hidden_dirs": ignored_hidden_dirs,
         "moves": moves,
         "rewrites": rewrites,
@@ -816,6 +1054,8 @@ def _plan_drift_key(core: dict[str, object]) -> dict[str, object]:
         "target_layout": core.get("target_layout"),
         "source_root_identity": core.get("source_root_identity"),
         "legacy_roots": core.get("legacy_roots"),
+        "legacy_roots_blocked": core.get("legacy_roots_blocked"),
+        "retirable_dirs": core.get("retirable_dirs"),
         "ignored_hidden_dirs": core.get("ignored_hidden_dirs"),
         "moves": core.get("moves"),
         "rewrites": core.get("rewrites"),
@@ -894,6 +1134,193 @@ def _collect_empty_tree_bottom_up(root: Path, rel_root: str) -> tuple[list[str],
                 return [], "LEGACY_ROOT_NOT_EMPTY"
             stack.append((ep, False))
     return collected, None
+
+
+def _write_preflight(
+    confirm_single_writer: bool,
+    confirm_sync_idle: bool,
+    confirm_backup_verified: bool,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Unified confirmation and lock-precheck guard for all mutating modes (§3.6)."""
+    if not (confirm_single_writer and confirm_sync_idle and confirm_backup_verified):
+        return None, "CONFIRMATIONS_REQUIRED"
+    lock_payload, _lock_code = run_check_locks()
+    lock_status = lock_payload.get("status")
+    if lock_status == WARN:
+        return lock_payload, "WATCHED_PROCESS_ACTIVE"
+    if lock_status != PASS:
+        return lock_payload, "LOCK_STATUS_UNKNOWN_MANUAL_REVIEW"
+    return lock_payload, None
+
+
+def _plan_journal_actions_match(plan: dict[str, object], journal: dict[str, object]) -> bool:
+    p_moves = plan.get("moves")
+    j_moves = journal.get("moves")
+    p_rewrites = plan.get("rewrites")
+    j_rewrites = journal.get("rewrites")
+    if not (isinstance(p_moves, list) and isinstance(j_moves, list) and isinstance(p_rewrites, list) and isinstance(j_rewrites, list)):
+        return False
+    if len(p_moves) != len(j_moves) or len(p_rewrites) != len(j_rewrites):
+        return False
+    for pm, jm in zip(p_moves, j_moves):
+        if not (isinstance(pm, dict) and isinstance(jm, dict)):
+            return False
+        if (
+            pm.get("old_rel") != jm.get("old_rel")
+            or pm.get("new_rel") != jm.get("new_rel")
+            or pm.get("before_sha256") != jm.get("before_sha256")
+        ):
+            return False
+    for pr, jr in zip(p_rewrites, j_rewrites):
+        if not (isinstance(pr, dict) and isinstance(jr, dict)):
+            return False
+        if (
+            pr.get("old_rel") != jr.get("old_rel")
+            or pr.get("target_rel") != jr.get("target_rel")
+            or pr.get("before_sha256") != jr.get("before_sha256")
+            or pr.get("after_sha256") != jr.get("after_sha256")
+        ):
+            return False
+    return True
+
+
+def _verify_batch_evidence(
+    root: Path,
+    batch_backup_dir: Path,
+    plan: dict[str, object],
+    journal: dict[str, object],
+) -> tuple[str | None, dict[str, object]]:
+    """Verify journal vs plan consistency, ALL move+rewrite backups, and live file hashes (§3.1/§3.7)."""
+    if not _plan_journal_actions_match(plan, journal):
+        return "JOURNAL_PLAN_ACTION_MISMATCH", {}
+
+    move_actions = journal.get("moves", [])
+    rewrite_actions = journal.get("rewrites", [])
+    for act in move_actions:  # type: ignore[union-attr]
+        if act.get("status") != "MOVED_VERIFIED":
+            return "INTERRUPTED_OR_UNKNOWN_STATE", {}
+    for ract in rewrite_actions:  # type: ignore[union-attr]
+        if ract.get("status") != "REWRITTEN_VERIFIED":
+            return "INTERRUPTED_OR_UNKNOWN_STATE", {}
+
+    backups_map = journal.get("backups")
+    if not isinstance(backups_map, dict):
+        return "BACKUP_MISSING", {}
+
+    backup_targets: dict[str, str] = {}
+    for m in move_actions:  # type: ignore[union-attr]
+        backup_targets[str(m["old_rel"])] = str(m["before_sha256"])
+    for r in rewrite_actions:  # type: ignore[union-attr]
+        backup_targets[str(r["old_rel"])] = str(r["before_sha256"])
+
+    for old_rel, exp_before_sha in sorted(backup_targets.items()):
+        bak_rel = backups_map.get(old_rel)
+        if not isinstance(bak_rel, str):
+            return "BACKUP_MISSING", {"old_rel": old_rel}
+        if bak_rel != old_rel:
+            return "JOURNAL_BACKUP_PATH_MISMATCH", {"old_rel": old_rel}
+        bak_fp, b_path_err = _safe_rel_path(batch_backup_dir, bak_rel)
+        if b_path_err is not None or bak_fp is None:
+            return b_path_err or "UNSAFE_BACKUP_DIR", {"old_rel": old_rel}
+        braw, b_err = _read_regular_single_bytes(bak_fp)
+        if b_err == "FILE_MISSING":
+            return "BACKUP_MISSING", {"old_rel": old_rel}
+        if b_err is not None or braw is None:
+            return b_err or "BACKUP_HASH_MISMATCH", {"old_rel": old_rel}
+        if sha256_bytes(braw) != exp_before_sha:
+            return "BACKUP_HASH_MISMATCH", {"old_rel": old_rel}
+
+    rewritten_after_map = {str(r["target_rel"]): str(r["after_sha256"]) for r in rewrite_actions}  # type: ignore[union-attr]
+    for act in move_actions:  # type: ignore[union-attr]
+        old_rel = str(act["old_rel"])
+        new_rel = str(act["new_rel"])
+        exp_sha = rewritten_after_map.get(new_rel, str(act["before_sha256"]))
+        old_fp, o_err = _safe_rel_path(root, old_rel)
+        if o_err is not None or old_fp is None:
+            return o_err or "PATH_ESCAPE", {"old_rel": old_rel}
+        if old_fp.exists() or is_reparse_or_link(old_fp):
+            return "OLD_FILE_STILL_EXISTS", {"old_rel": old_rel}
+        new_fp, n_err = _safe_rel_path(root, new_rel)
+        if n_err is not None or new_fp is None:
+            return n_err or "PATH_ESCAPE", {"new_rel": new_rel}
+        raw, r_err = _read_regular_single_bytes(new_fp)
+        if r_err is not None or raw is None or sha256_bytes(raw) != exp_sha:
+            return (r_err if r_err == "UNSAFE_LINK_DETECTED" else "CONTENT_HASH_MISMATCH"), {"new_rel": new_rel}
+
+    for ract in rewrite_actions:  # type: ignore[union-attr]
+        target_rel = str(ract["target_rel"])
+        dst_fp, d_err = _safe_rel_path(root, target_rel)
+        if d_err is not None or dst_fp is None:
+            return d_err or "PATH_ESCAPE", {"target_rel": target_rel}
+        raw, r_err = _read_regular_single_bytes(dst_fp)
+        if r_err is not None or raw is None or sha256_bytes(raw) != str(ract["after_sha256"]):
+            return (r_err if r_err == "UNSAFE_LINK_DETECTED" else "CONTENT_HASH_MISMATCH"), {"target_rel": target_rel}
+
+    return None, {}
+
+
+def _check_retire_tree_against_plan(
+    root: Path,
+    rel_root: str,
+    retirable_set: set[str],
+) -> tuple[list[str], list[str], str | None]:
+    """Enumerate an empty legacy root strictly against plan['retirable_dirs'] (§3.3/§3.7)."""
+    base, b_err = _safe_rel_path(root, rel_root)
+    if b_err is not None or base is None:
+        return [], [rel_root], b_err or "LEGACY_ROOT_NOT_EMPTY"
+    st, err = _stat_no_follow(base)
+    if err == "FILE_MISSING":
+        return [], [], None
+    if err is not None or st is None:
+        return [], [rel_root], err or "LEGACY_ROOT_NOT_EMPTY"
+    if not stat.S_ISDIR(st.st_mode):
+        return [], [rel_root], "LEGACY_ROOT_NOT_EMPTY"
+
+    unexpected: list[str] = []
+    collected: list[str] = []
+    stack: list[tuple[Path, bool]] = [(base, False)]
+    while stack:
+        cur, visited = stack.pop()
+        cur_rel = cur.relative_to(root).as_posix()
+        if visited:
+            collected.append(cur_rel)
+            continue
+        cst, cerr = _stat_no_follow(cur)
+        if cerr == "UNSAFE_LINK_DETECTED":
+            return [], [cur_rel], "UNSAFE_LINK_DETECTED"
+        if cerr is not None or cst is None or not stat.S_ISDIR(cst.st_mode):
+            return [], [cur_rel], cerr or "LEGACY_ROOT_NOT_EMPTY"
+        if _is_hidden_rel_path(cur_rel) or cur_rel not in retirable_set:
+            unexpected.append(cur_rel)
+            continue
+        try:
+            entries = sorted(os.scandir(cur), key=lambda e: e.name)
+        except OSError:
+            return [], [cur_rel], "UNREADABLE_DIR"
+        stack.append((cur, True))
+        for entry in entries:
+            ep = Path(entry.path)
+            rel_p = ep.relative_to(root).as_posix()
+            est, eerr = _stat_no_follow(ep)
+            if eerr == "UNSAFE_LINK_DETECTED":
+                return [], [rel_p], "UNSAFE_LINK_DETECTED"
+            if eerr is not None or est is None:
+                unexpected.append(rel_p)
+                continue
+            if entry.name.startswith("."):
+                unexpected.append(rel_p)
+                continue
+            if not stat.S_ISDIR(est.st_mode):
+                unexpected.append(rel_p)
+                continue
+            if rel_p not in retirable_set:
+                unexpected.append(rel_p)
+                continue
+            stack.append((ep, False))
+
+    if unexpected:
+        return [], sorted(unexpected), "LEGACY_ROOT_NOT_EMPTY"
+    return collected, [], None
 
 
 def _ensure_dir_tracked(root: Path, rel_dir: str, created_dirs: list[str]) -> str | None:
@@ -1003,11 +1430,15 @@ def run_refactor_tree(
                 "restricted_unapproved": len(plan["restricted_unapproved"]),  # type: ignore[arg-type]
                 "conflicts": len(plan["conflicts"]),  # type: ignore[arg-type]
                 "legacy_roots": len(plan["legacy_roots"]),  # type: ignore[arg-type]
+                "legacy_roots_blocked": len(plan["legacy_roots_blocked"]),  # type: ignore[arg-type]
+                "retirable_dirs": len(plan["retirable_dirs"]),  # type: ignore[arg-type]
                 "ignored_hidden_dirs": len(plan["ignored_hidden_dirs"]),  # type: ignore[arg-type]
             },
             "conflicts": plan["conflicts"],
             "restricted_unapproved": plan["restricted_unapproved"],
             "legacy_roots": plan["legacy_roots"],
+            "legacy_roots_blocked": plan["legacy_roots_blocked"],
+            "retirable_dirs": plan["retirable_dirs"],
         }, exit_code_for(PASS)
 
     # All non-dry-run modes require an explicit approved plan and SHA-256.
@@ -1030,11 +1461,16 @@ def run_refactor_tree(
 
     # ── APPLY ─────────────────────────────────────────────────────────────────
     if mode == "apply":
-        if not (confirm_single_writer and confirm_sync_idle and confirm_backup_verified):
-            return _fail("CONFIRMATIONS_REQUIRED")
-        lock_payload, _lock_code = run_check_locks()
-        if lock_payload.get("status") == WARN:
-            return _fail("WATCHED_PROCESS_ACTIVE", lock_precheck=lock_payload)
+        lock_payload, pf_err = _write_preflight(
+            confirm_single_writer,
+            confirm_sync_idle,
+            confirm_backup_verified,
+        )
+        if pf_err is not None or lock_payload is None:
+            extra_pf: dict[str, object] = {}
+            if lock_payload is not None:
+                extra_pf["lock_precheck"] = lock_payload
+            return _fail(pf_err or "CONFIRMATIONS_REQUIRED", **extra_pf)
 
         # Batch 2: retire verified empty legacy roots under separate explicit flag.
         if retire_empty_legacy_roots:
@@ -1043,17 +1479,48 @@ def run_refactor_tree(
             journal, j_err = _load_verified_journal(journal_path, expected_plan_sha256, root)
             if j_err is not None or journal is None:
                 return _fail(j_err or "JOURNAL_INVALID")
-            if journal.get("phase") != "APPLIED_RESIDUAL_OLD_ROOTS":
-                return _fail("INVALID_JOURNAL_PHASE_FOR_RETIRE", phase=journal.get("phase"))
+            cur_phase = journal.get("phase")
+            if cur_phase == "RETIRE_IN_PROGRESS":
+                return _fail("RETIRE_INTERRUPTED_MANUAL_REVIEW", phase=cur_phase)
+            if cur_phase != "APPLIED_RESIDUAL_OLD_ROOTS":
+                return _fail("INVALID_JOURNAL_PHASE_FOR_RETIRE", phase=cur_phase)
+
+            batch_bdir, bb_err = _safe_existing_backup_dir(backup_dir, batch_id)
+            if bb_err is not None or batch_bdir is None:
+                return _fail(bb_err or "UNSAFE_BACKUP_DIR", migration_complete=False)
+
+            # §3.1: re-verify ALL move+rewrite backups and live file hashes before retiring anything.
+            ev_err, ev_extra = _verify_batch_evidence(root, batch_bdir, plan, journal)
+            if ev_err is not None:
+                return _fail(ev_err, migration_complete=False, **ev_extra)
+
+            # §3.3: block retirement if any legacy root had hidden entries at dry-run time
+            # or now contains files, links, hidden entries, or unapproved directories.
+            blocked_roots = plan.get("legacy_roots_blocked")
+            if isinstance(blocked_roots, list) and blocked_roots:
+                return _fail(
+                    "LEGACY_ROOT_NOT_EMPTY",
+                    legacy_roots_blocked=blocked_roots,
+                    migration_complete=False,
+                )
+            retirable_list = plan.get("retirable_dirs")
+            if not isinstance(retirable_list, list):
+                return _fail("PLAN_RETIRABLE_DIRS_MISSING", migration_complete=False)
+            retirable_set = {str(d) for d in retirable_list if isinstance(d, str) and not _is_hidden_rel_path(d)}
 
             dirs_to_remove: list[str] = []
             for leg_root in plan.get("legacy_roots", []):  # type: ignore[union-attr]
-                sub_dirs, c_err = _collect_empty_tree_bottom_up(root, str(leg_root))
+                sub_dirs, unexpected, c_err = _check_retire_tree_against_plan(root, str(leg_root), retirable_set)
                 if c_err is not None:
-                    return _fail(c_err, legacy_root=str(leg_root))
+                    extra_r: dict[str, object] = {"legacy_root": str(leg_root), "migration_complete": False}
+                    if unexpected:
+                        extra_r["unexpected"] = unexpected
+                    return _fail(c_err, **extra_r)
                 dirs_to_remove.extend(sub_dirs)
 
-            retired_record_path = batch_backup_dir / "retired-legacy-dirs.json"
+            retired_record_path, rr_err = _safe_rel_path(batch_bdir, "retired-legacy-dirs.json")
+            if rr_err is not None or retired_record_path is None:
+                return _fail(rr_err or "UNSAFE_BACKUP_DIR", migration_complete=False)
             ok_rec, rec_err = _write_json_exclusive(
                 retired_record_path,
                 {
@@ -1064,27 +1531,42 @@ def run_refactor_tree(
                 },
             )
             if not ok_rec:
-                return _fail(rec_err or "RETIRE_RECORD_WRITE_FAILED")
+                return _fail(rec_err or "RETIRE_RECORD_WRITE_FAILED", migration_complete=False)
+
+            # §3.4: persist RETIRE_IN_PROGRESS intent before deleting any directory.
+            journal["phase"] = "RETIRE_IN_PROGRESS"
+            journal["retire_intended"] = list(dirs_to_remove)
+            journal["retired_legacy_dirs"] = []
+            journal["lock_precheck"] = lock_payload
+            journal["updated_at"] = _utc_now_iso()
+            j_ok, jw_err = _save_journal(journal_path, journal)
+            if not j_ok:
+                return _fail(jw_err or "RETIRE_JOURNAL_WRITE_FAILED", migration_complete=False)
 
             retired_done: list[str] = []
             for rel_d in dirs_to_remove:
-                dp = root.joinpath(*rel_d.split("/"))
+                dp, dp_err = _safe_rel_path(root, rel_d)
+                if dp_err is not None or dp is None:
+                    return _fail(dp_err or "LEGACY_ROOT_RMDIR_FAILED", retired_count=len(retired_done), migration_complete=False)
                 try:
                     dp.rmdir()
                     retired_done.append(rel_d)
                 except OSError:
                     journal["retired_legacy_dirs"] = retired_done
-                    journal["lock_precheck"] = lock_payload
+                    journal["updated_at"] = _utc_now_iso()
                     _save_journal(journal_path, journal)
-                    return _fail("LEGACY_ROOT_RMDIR_FAILED", retired_count=len(retired_done))
+                    return _fail("LEGACY_ROOT_RMDIR_FAILED", retired_count=len(retired_done), migration_complete=False)
+                journal["retired_legacy_dirs"] = list(retired_done)
+                journal["updated_at"] = _utc_now_iso()
+                step_ok, step_err = _save_journal(journal_path, journal)
+                if not step_ok:
+                    return _fail("RETIRE_JOURNAL_UNVERIFIED", detail=step_err, retired_count=len(retired_done), migration_complete=False)
 
-            journal["retired_legacy_dirs"] = retired_done
-            journal["lock_precheck"] = lock_payload
             journal["phase"] = "APPLIED_COMPLETE"
             journal["updated_at"] = _utc_now_iso()
             j_ok, jw_err = _save_journal(journal_path, journal)
             if not j_ok:
-                return _fail(jw_err or "JOURNAL_WRITE_FAILED")
+                return _fail("RETIRE_JOURNAL_UNVERIFIED", detail=jw_err, retired_count=len(retired_done), migration_complete=False)
             return {
                 "schema": PLAN_SCHEMA_VERSION,
                 "status": PASS,
@@ -1093,7 +1575,7 @@ def run_refactor_tree(
                 "batch_id": batch_id,
                 "phase": "APPLIED_COMPLETE",
                 "retired_count": len(retired_done),
-                "migration_complete": True,
+                "migration_complete": False,
                 "lock_precheck": lock_payload,
             }, exit_code_for(PASS)
 
@@ -1102,6 +1584,10 @@ def run_refactor_tree(
             return _fail("PLAN_NOT_READY")
         if journal_path.exists() or is_reparse_or_link(journal_path):
             return _fail("JOURNAL_ALREADY_EXISTS_INSPECT_OR_ROLLBACK")
+        batch_backup_check, bbc_err = _safe_rel_path(backup_dir, batch_id)
+        if bbc_err is not None or batch_backup_check is None:
+            return _fail(bbc_err or "UNSAFE_BACKUP_DIR")
+        batch_backup_dir = batch_backup_check
         if batch_backup_dir.exists() or is_reparse_or_link(batch_backup_dir):
             return _fail("BACKUP_BATCH_ALREADY_EXISTS")
 
@@ -1150,6 +1636,7 @@ def run_refactor_tree(
             "created_dirs": [],
             "moves": move_actions,
             "rewrites": rewrite_actions,
+            "retire_intended": [],
             "retired_legacy_dirs": [],
         }
         j_ok, j_err = _save_journal(journal_path, journal)
@@ -1170,14 +1657,22 @@ def run_refactor_tree(
 
         backups_map: dict[str, str] = {}
         for old_rel in sorted(backup_targets):
-            src_fp = root.joinpath(*old_rel.split("/"))
+            src_fp, sp_err = _safe_rel_path(root, old_rel)
+            if sp_err is not None or src_fp is None:
+                journal["phase"] = "FAILED_BEFORE_MUTATION"
+                _save_journal(journal_path, journal)
+                return _fail(sp_err or "PATH_ESCAPE", old_rel=old_rel)
             raw, r_err = _read_regular_single_bytes(src_fp)
             if r_err is not None or raw is None or sha256_bytes(raw) != backup_targets[old_rel]:
                 journal["phase"] = "FAILED_BEFORE_MUTATION"
                 _save_journal(journal_path, journal)
                 return _fail("SOURCE_CHANGED_BEFORE_BACKUP", old_rel=old_rel)
             bak_rel = old_rel
-            bak_fp = batch_backup_dir.joinpath(*bak_rel.split("/"))
+            bak_fp, bp_err = _safe_rel_path(batch_backup_dir, bak_rel)
+            if bp_err is not None or bak_fp is None:
+                journal["phase"] = "FAILED_BEFORE_MUTATION"
+                _save_journal(journal_path, journal)
+                return _fail(bp_err or "UNSAFE_BACKUP_DIR", old_rel=old_rel)
             bak_fp.parent.mkdir(parents=True, exist_ok=True)
             b_ok, b_err = write_new_exclusive(bak_fp, raw, temp_prefix="mbak")
             if not b_ok:
@@ -1201,15 +1696,21 @@ def run_refactor_tree(
                 _save_journal(journal_path, journal)
                 return _fail(d_err)
         journal["created_dirs"] = created_dirs
-        _save_journal(journal_path, journal)
+        j_ok, j_err = _save_journal(journal_path, journal)
+        if not j_ok:
+            return _fail(j_err or "JOURNAL_WRITE_FAILED")
 
         # Step 3: Controlled moves (copy exclusively -> readback SHA -> remove old).
         for act in move_actions:
             old_rel = str(act["old_rel"])
             new_rel = str(act["new_rel"])
             exp_sha = str(act["before_sha256"])
-            src_fp = root.joinpath(*old_rel.split("/"))
-            dst_fp = root.joinpath(*new_rel.split("/"))
+            src_fp, sp_err = _safe_rel_path(root, old_rel)
+            dst_fp, dp_err = _safe_rel_path(root, new_rel)
+            if sp_err is not None or src_fp is None or dp_err is not None or dst_fp is None:
+                journal["phase"] = "FAILED_PARTIAL"
+                _save_journal(journal_path, journal)
+                return _fail(sp_err or dp_err or "PATH_ESCAPE", old_rel=old_rel)
 
             parent_rel = posixpath.dirname(new_rel)
             if parent_rel:
@@ -1259,7 +1760,11 @@ def run_refactor_tree(
             target_rel = str(ract["target_rel"])
             before_sha = str(ract["before_sha256"])
             after_sha = str(ract["after_sha256"])
-            dst_fp = root.joinpath(*target_rel.split("/"))
+            dst_fp, dp_err = _safe_rel_path(root, target_rel)
+            if dp_err is not None or dst_fp is None:
+                journal["phase"] = "FAILED_PARTIAL"
+                _save_journal(journal_path, journal)
+                return _fail(dp_err or "PATH_ESCAPE", target_rel=target_rel)
             new_bytes = rewrite_payloads.get(target_rel)
             if new_bytes is None or sha256_bytes(new_bytes) != after_sha:
                 journal["phase"] = "FAILED_PARTIAL"
@@ -1311,7 +1816,7 @@ def run_refactor_tree(
         journal["updated_at"] = _utc_now_iso()
         j_ok, j_err = _save_journal(journal_path, journal)
         if not j_ok:
-            return _fail(j_err or "JOURNAL_WRITE_FAILED")
+            return _fail(j_err or "JOURNAL_WRITE_FAILED", migration_complete=False)
 
         return {
             "schema": PLAN_SCHEMA_VERSION,
@@ -1320,7 +1825,7 @@ def run_refactor_tree(
             "mode": "apply",
             "batch_id": batch_id,
             "phase": phase,
-            "migration_complete": not residual_roots,
+            "migration_complete": False,
             "residual_legacy_roots": residual_roots,
             "counts": {
                 "moves": len(move_actions),
@@ -1341,51 +1846,27 @@ def run_refactor_tree(
             return _fail("HELPER_VERSION_MISMATCH")
 
         phase = str(journal.get("phase", ""))
-        move_actions = journal.get("moves", [])
-        rewrite_actions = journal.get("rewrites", [])
         if phase not in ("APPLIED_RESIDUAL_OLD_ROOTS", "APPLIED_COMPLETE"):
             return _fail("INTERRUPTED_OR_UNKNOWN_STATE", phase=phase, migration_complete=False)
-        for act in move_actions:  # type: ignore[union-attr]
-            if act.get("status") != "MOVED_VERIFIED":
-                return _fail("INTERRUPTED_OR_UNKNOWN_STATE", phase=phase, migration_complete=False)
-        for ract in rewrite_actions:  # type: ignore[union-attr]
-            if ract.get("status") != "REWRITTEN_VERIFIED":
-                return _fail("INTERRUPTED_OR_UNKNOWN_STATE", phase=phase, migration_complete=False)
 
-        rewritten_after_map = {str(r["target_rel"]): str(r["after_sha256"]) for r in rewrite_actions}  # type: ignore[union-attr]
-        for act in move_actions:  # type: ignore[union-attr]
-            old_rel = str(act["old_rel"])
-            new_rel = str(act["new_rel"])
-            exp_sha = rewritten_after_map.get(new_rel, str(act["before_sha256"]))
-            if root.joinpath(*old_rel.split("/")).exists():
-                return _fail("OLD_FILE_STILL_EXISTS", old_rel=old_rel, migration_complete=False)
-            raw, r_err = _read_regular_single_bytes(root.joinpath(*new_rel.split("/")))
-            if r_err is not None or raw is None or sha256_bytes(raw) != exp_sha:
-                return _fail("CONTENT_HASH_MISMATCH", new_rel=new_rel, migration_complete=False)
+        batch_bdir, bb_err = _safe_existing_backup_dir(backup_dir, batch_id)
+        if bb_err is not None or batch_bdir is None:
+            return _fail(bb_err or "UNSAFE_BACKUP_DIR", migration_complete=False)
 
-        backups_map = journal.get("backups", {})
-        for ract in rewrite_actions:  # type: ignore[union-attr]
-            old_rel = str(ract["old_rel"])
-            target_rel = str(ract["target_rel"])
-            raw, r_err = _read_regular_single_bytes(root.joinpath(*target_rel.split("/")))
-            if r_err is not None or raw is None or sha256_bytes(raw) != str(ract["after_sha256"]):
-                return _fail("CONTENT_HASH_MISMATCH", target_rel=target_rel, migration_complete=False)
-            bak_rel = backups_map.get(old_rel) if isinstance(backups_map, dict) else None
-            if not isinstance(bak_rel, str):
-                return _fail("BACKUP_MISSING", old_rel=old_rel, migration_complete=False)
-            braw, b_err = _read_regular_single_bytes(batch_backup_dir.joinpath(*bak_rel.split("/")))
-            if b_err is not None or braw is None or sha256_bytes(braw) != str(ract["before_sha256"]):
-                return _fail("BACKUP_HASH_MISMATCH", old_rel=old_rel, migration_complete=False)
+        ev_err, ev_extra = _verify_batch_evidence(root, batch_bdir, plan, journal)
+        if ev_err is not None:
+            return _fail(ev_err, migration_complete=False, **ev_extra)
 
         # Residual empty legacy roots: transition state (never report migration_complete=True).
         present_legacy: list[str] = []
         for leg_root in plan.get("legacy_roots", []):  # type: ignore[union-attr]
-            lp = root.joinpath(*str(leg_root).split("/"))
+            lp, lp_err = _safe_rel_path(root, str(leg_root))
+            if lp_err is not None or lp is None:
+                return _fail(lp_err or "LEGACY_ROOT_NOT_EMPTY", legacy_root=str(leg_root), migration_complete=False)
             if lp.exists() or is_reparse_or_link(lp):
-                sub_dirs, c_err = _collect_empty_tree_bottom_up(root, str(leg_root))
+                _sub_dirs, c_err = _collect_empty_tree_bottom_up(root, str(leg_root))
                 if c_err is not None:
                     return _fail("LEGACY_ROOT_NOT_EMPTY", legacy_root=str(leg_root), migration_complete=False)
-                _ = sub_dirs
                 present_legacy.append(str(leg_root))
 
         if present_legacy or phase == "APPLIED_RESIDUAL_OLD_ROOTS":
@@ -1445,34 +1926,205 @@ def run_refactor_tree(
             lint=lint_summary,
         )
 
-    # ── ROLLBACK ──────────────────────────────────────────────────────────────
+    # ── ROLLBACK (two-phase: full conflict preflight with ZERO mutation before execute) ──
+    lock_payload, pf_err = _write_preflight(
+        confirm_single_writer,
+        confirm_sync_idle,
+        confirm_backup_verified,
+    )
+    if pf_err is not None or lock_payload is None:
+        extra_rb_pf: dict[str, object] = {}
+        if lock_payload is not None:
+            extra_rb_pf["lock_precheck"] = lock_payload
+        return _fail(pf_err or "CONFIRMATIONS_REQUIRED", **extra_rb_pf)
+
     if not journal_path.exists():
-        return _fail("JOURNAL_MISSING")
+        return _fail("JOURNAL_MISSING", lock_precheck=lock_payload)
     journal, j_err = _load_verified_journal(journal_path, expected_plan_sha256, root)
     if j_err is not None or journal is None:
-        return _fail(j_err or "JOURNAL_INVALID")
+        return _fail(j_err or "JOURNAL_INVALID", lock_precheck=lock_payload)
+    if not _plan_journal_actions_match(plan, journal):
+        return _fail("JOURNAL_PLAN_ACTION_MISMATCH", lock_precheck=lock_payload)
 
-    frozen_conflicts: list[dict[str, object]] = []
-    frozen_old_rels: set[str] = set()
+    batch_bdir, bb_err = _safe_existing_backup_dir(backup_dir, batch_id)
+    if bb_err is not None or batch_bdir is None:
+        return _fail(bb_err or "UNSAFE_BACKUP_DIR", lock_precheck=lock_payload)
+
     backups_map = journal.get("backups", {}) if isinstance(journal.get("backups"), dict) else {}
+    plan_retirable_set = {
+        str(d) for d in plan.get("retirable_dirs", [])  # type: ignore[union-attr]
+        if isinstance(d, str) and not _is_hidden_rel_path(d)
+    }
 
-    # Recreate retired empty legacy directories if batch 2 had removed them.
-    for rel_d in reversed(list(journal.get("retired_legacy_dirs", []))):  # type: ignore[arg-type]
-        dp = root.joinpath(*str(rel_d).split("/"))
-        if is_reparse_or_link(dp):
-            frozen_conflicts.append({"kind": "dir", "path": str(rel_d), "reason": "UNSAFE_LINK_DETECTED"})
+    # Build full union of directories that may need recreation after batch 2 or crash.
+    dirs_to_recreate_set: set[str] = set()
+    for d in list(journal.get("retired_legacy_dirs", [])):  # type: ignore[arg-type]
+        if isinstance(d, str):
+            dirs_to_recreate_set.add(d)
+    for d in list(journal.get("retire_intended", [])):  # type: ignore[arg-type]
+        if isinstance(d, str):
+            dirs_to_recreate_set.add(d)
+    retired_rec_fp, rr_err = _safe_rel_path(batch_bdir, "retired-legacy-dirs.json")
+    if rr_err is None and retired_rec_fp is not None and retired_rec_fp.exists():
+        rec_data, rec_load_err = _load_json_strict(retired_rec_fp)
+        if rec_load_err is not None or rec_data is None:
+            return _fail("RETIRE_RECORD_INVALID", lock_precheck=lock_payload)
+        if rec_data.get("batch_id") != batch_id or rec_data.get("plan_sha256") != plan["plan_sha256"]:
+            return _fail("RETIRE_RECORD_MISMATCH", lock_precheck=lock_payload)
+        for d in rec_data.get("retired_dirs", []):  # type: ignore[union-attr]
+            if isinstance(d, str):
+                dirs_to_recreate_set.add(d)
+    dirs_to_recreate = sorted(dirs_to_recreate_set, key=lambda p: (p.count("/"), p))
+
+    # Phase 1: Full read-only conflict preflight (ANY conflict -> freeze whole batch, ZERO writes).
+    preflight_conflicts: list[dict[str, object]] = []
+    if rr_err is not None:
+        preflight_conflicts.append({"kind": "dir", "path": "retired-legacy-dirs.json", "reason": rr_err})
+
+    for rel_d in dirs_to_recreate:
+        if _is_hidden_rel_path(rel_d) or rel_d not in plan_retirable_set:
+            preflight_conflicts.append({"kind": "dir", "path": rel_d, "reason": "UNAUTHORIZED_RETIRE_DIR"})
             continue
-        if dp.exists():
+        dp, dp_err = _safe_rel_path(root, rel_d)
+        if dp_err is not None or dp is None:
+            preflight_conflicts.append({"kind": "dir", "path": rel_d, "reason": dp_err or "UNSAFE_LINK_DETECTED"})
+            continue
+        if dp.exists() or is_reparse_or_link(dp):
             dst, derr = _stat_no_follow(dp)
             if derr is not None or dst is None or not stat.S_ISDIR(dst.st_mode):
-                frozen_conflicts.append({"kind": "dir", "path": str(rel_d), "reason": "OCCUPIED_NON_DIR"})
-            continue
-        try:
-            dp.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            frozen_conflicts.append({"kind": "dir", "path": str(rel_d), "reason": "DIR_RECREATE_FAILED"})
+                preflight_conflicts.append({"kind": "dir", "path": rel_d, "reason": derr or "OCCUPIED_NON_DIR"})
 
-    # Step 1: Reverse rewrite actions.
+    active_rewrite_by_target: dict[str, tuple[str, str]] = {}
+    for ract in reversed(list(journal.get("rewrites", []))):  # type: ignore[arg-type]
+        st_name = str(ract.get("status", "PENDING"))
+        if st_name not in ("INTENT_REWRITE", "REWRITTEN_VERIFIED"):
+            continue
+        old_rel = str(ract["old_rel"])
+        target_rel = str(ract["target_rel"])
+        before_sha = str(ract["before_sha256"])
+        after_sha = str(ract["after_sha256"])
+        active_rewrite_by_target[target_rel] = (before_sha, after_sha)
+
+        bak_rel = backups_map.get(old_rel)
+        if not isinstance(bak_rel, str) or bak_rel != old_rel:
+            preflight_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": "BACKUP_MISSING"})
+            continue
+        bak_fp, bp_err = _safe_rel_path(batch_bdir, bak_rel)
+        if bp_err is not None or bak_fp is None:
+            preflight_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": bp_err or "UNSAFE_BACKUP_DIR"})
+            continue
+        braw, b_err = _read_regular_single_bytes(bak_fp)
+        if b_err is not None or braw is None or sha256_bytes(braw) != before_sha:
+            preflight_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": "BACKUP_HASH_MISMATCH"})
+            continue
+
+        dst_fp, d_err = _safe_rel_path(root, target_rel)
+        if d_err is not None or dst_fp is None:
+            preflight_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": d_err or "UNSAFE_LINK_DETECTED"})
+            continue
+        cur_raw, cur_err = _read_regular_single_bytes(dst_fp)
+        if cur_err is not None or cur_raw is None:
+            preflight_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": cur_err or "UNREADABLE_TARGET"})
+            continue
+        cur_sha = sha256_bytes(cur_raw)
+        if cur_sha not in (before_sha, after_sha):
+            preflight_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": "THIRD_PARTY_MODIFIED"})
+
+    for act in reversed(list(journal.get("moves", []))):  # type: ignore[arg-type]
+        st_name = str(act.get("status", "PENDING"))
+        if st_name not in ("INTENT_MOVE", "MOVED_VERIFIED"):
+            continue
+        old_rel = str(act["old_rel"])
+        new_rel = str(act["new_rel"])
+        before_sha = str(act["before_sha256"])
+        bak_rel = backups_map.get(old_rel)
+        if not isinstance(bak_rel, str) or bak_rel != old_rel:
+            preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "BACKUP_MISSING"})
+            continue
+        bak_fp, bp_err = _safe_rel_path(batch_bdir, bak_rel)
+        if bp_err is not None or bak_fp is None:
+            preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": bp_err or "UNSAFE_BACKUP_DIR"})
+            continue
+        braw, b_err = _read_regular_single_bytes(bak_fp)
+        if b_err is not None or braw is None or sha256_bytes(braw) != before_sha:
+            preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "BACKUP_HASH_MISMATCH"})
+            continue
+
+        old_fp, o_err = _safe_rel_path(root, old_rel)
+        new_fp, n_err = _safe_rel_path(root, new_rel)
+        if o_err is not None or old_fp is None:
+            preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": o_err or "UNSAFE_LINK_DETECTED"})
+            continue
+        if n_err is not None or new_fp is None:
+            preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": n_err or "UNSAFE_LINK_DETECTED"})
+            continue
+
+        allowed_new_shas = {before_sha}
+        if new_rel in active_rewrite_by_target:
+            allowed_new_shas.add(active_rewrite_by_target[new_rel][1])
+
+        old_exists = old_fp.exists() or is_reparse_or_link(old_fp)
+        new_exists = new_fp.exists() or is_reparse_or_link(new_fp)
+        if not old_exists and not new_exists:
+            preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "BOTH_PATHS_MISSING"})
+            continue
+        if old_exists and new_exists:
+            o_raw, o_rerr = _read_regular_single_bytes(old_fp)
+            n_raw, n_rerr = _read_regular_single_bytes(new_fp)
+            if (
+                o_rerr is not None
+                or o_raw is None
+                or sha256_bytes(o_raw) != before_sha
+                or n_rerr is not None
+                or n_raw is None
+                or sha256_bytes(n_raw) not in allowed_new_shas
+            ):
+                preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "BOTH_PATHS_CONFLICT_PRESERVED"})
+            continue
+        if old_exists:
+            o_raw, o_rerr = _read_regular_single_bytes(old_fp)
+            if o_rerr is not None or o_raw is None or sha256_bytes(o_raw) != before_sha:
+                preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "OLD_PATH_THIRD_PARTY_MODIFIED"})
+            continue
+        n_raw, n_rerr = _read_regular_single_bytes(new_fp)
+        if n_rerr is not None or n_raw is None or sha256_bytes(n_raw) not in allowed_new_shas:
+            preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "NEW_PATH_THIRD_PARTY_MODIFIED"})
+
+    if preflight_conflicts:
+        journal["phase"] = "ROLLBACK_BLOCKED_CONFLICTS"
+        journal["lock_precheck"] = lock_payload
+        journal["updated_at"] = _utc_now_iso()
+        _save_journal(journal_path, journal)
+        return _fail(
+            "ROLLBACK_CONFLICTS_FROZEN",
+            mode="rollback",
+            batch_id=batch_id,
+            phase="ROLLBACK_BLOCKED_CONFLICTS",
+            reverted_moves=0,
+            reverted_rewrites=0,
+            removed_dirs_count=0,
+            frozen_conflicts=preflight_conflicts,
+            lock_precheck=lock_payload,
+        )
+
+    # Phase 2: Execute rollback (persist ROLLBACK_IN_PROGRESS before ANY vault mutation).
+    journal["phase"] = "ROLLBACK_IN_PROGRESS"
+    journal["lock_precheck"] = lock_payload
+    journal["updated_at"] = _utc_now_iso()
+    j_ok, j_err = _save_journal(journal_path, journal)
+    if not j_ok:
+        return _fail("ROLLBACK_JOURNAL_WRITE_FAILED", detail=j_err, lock_precheck=lock_payload)
+
+    for rel_d in dirs_to_recreate:
+        dp, dp_err = _safe_rel_path(root, rel_d)
+        if dp_err is not None or dp is None:
+            return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", detail=dp_err or "UNSAFE_LINK_DETECTED", lock_precheck=lock_payload)
+        if not dp.exists():
+            try:
+                dp.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", detail="DIR_RECREATE_FAILED", lock_precheck=lock_payload)
+
     reverted_rewrites = 0
     for ract in reversed(list(journal.get("rewrites", []))):  # type: ignore[arg-type]
         st_name = str(ract.get("status", "PENDING"))
@@ -1482,54 +2134,41 @@ def run_refactor_tree(
         target_rel = str(ract["target_rel"])
         before_sha = str(ract["before_sha256"])
         after_sha = str(ract["after_sha256"])
-        bak_rel = backups_map.get(old_rel)
-        bak_fp = batch_backup_dir.joinpath(*str(bak_rel).split("/")) if isinstance(bak_rel, str) else None
-        dst_fp = root.joinpath(*target_rel.split("/"))
-
+        bak_fp, bp_err = _safe_rel_path(batch_bdir, str(backups_map[old_rel]))
+        dst_fp, dp_err = _safe_rel_path(root, target_rel)
+        if bp_err is not None or bak_fp is None or dp_err is not None or dst_fp is None:
+            return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", target_rel=target_rel, lock_precheck=lock_payload)
         cur_raw, cur_err = _read_regular_single_bytes(dst_fp)
         if cur_err is not None or cur_raw is None:
-            frozen_old_rels.add(old_rel)
-            frozen_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": cur_err or "UNREADABLE_TARGET"})
-            continue
+            return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", target_rel=target_rel, lock_precheck=lock_payload)
         cur_sha = sha256_bytes(cur_raw)
         if cur_sha == before_sha:
             ract["status"] = "ROLLED_BACK"
             reverted_rewrites += 1
-            continue
-        if cur_sha != after_sha:
-            frozen_old_rels.add(old_rel)
-            frozen_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": "THIRD_PARTY_MODIFIED"})
-            continue
-        if bak_fp is None:
-            frozen_old_rels.add(old_rel)
-            frozen_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": None, "reason": "BACKUP_MISSING"})
-            continue
-        bak_raw, b_err = _read_regular_single_bytes(bak_fp)
-        if b_err is not None or bak_raw is None or sha256_bytes(bak_raw) != before_sha:
-            frozen_old_rels.add(old_rel)
-            frozen_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": "BACKUP_HASH_MISMATCH"})
-            continue
-        tmp_rb, stg_err = _write_temp_synced(dst_fp.parent, "rb", bak_raw, "rollback_rewrite")
-        if stg_err is not None or tmp_rb is None:
-            frozen_old_rels.add(old_rel)
-            frozen_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": stg_err or "ROLLBACK_STAGE_FAILED"})
-            continue
-        try:
-            os.replace(tmp_rb, dst_fp)
-        except OSError:
-            _remove_quiet(tmp_rb)
-            frozen_old_rels.add(old_rel)
-            frozen_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": "ROLLBACK_REPLACE_FAILED"})
-            continue
-        chk_raw, chk_err = _read_regular_single_bytes(dst_fp)
-        if chk_err is not None or chk_raw is None or sha256_bytes(chk_raw) != before_sha:
-            frozen_old_rels.add(old_rel)
-            frozen_conflicts.append({"kind": "rewrite", "target_rel": target_rel, "backup_rel": bak_rel, "reason": "ROLLBACK_READBACK_MISMATCH"})
-            continue
-        ract["status"] = "ROLLED_BACK"
-        reverted_rewrites += 1
+        elif cur_sha == after_sha:
+            bak_raw, b_err = _read_regular_single_bytes(bak_fp)
+            if b_err is not None or bak_raw is None or sha256_bytes(bak_raw) != before_sha:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", target_rel=target_rel, lock_precheck=lock_payload)
+            tmp_rb, stg_err = _write_temp_synced(dst_fp.parent, "rb", bak_raw, "rollback_rewrite")
+            if stg_err is not None or tmp_rb is None:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", target_rel=target_rel, lock_precheck=lock_payload)
+            try:
+                os.replace(tmp_rb, dst_fp)
+            except OSError:
+                _remove_quiet(tmp_rb)
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", target_rel=target_rel, lock_precheck=lock_payload)
+            chk_raw, chk_err = _read_regular_single_bytes(dst_fp)
+            if chk_err is not None or chk_raw is None or sha256_bytes(chk_raw) != before_sha:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", target_rel=target_rel, lock_precheck=lock_payload)
+            ract["status"] = "ROLLED_BACK"
+            reverted_rewrites += 1
+        else:
+            return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", target_rel=target_rel, lock_precheck=lock_payload)
+        journal["updated_at"] = _utc_now_iso()
+        s_ok, s_err = _save_journal(journal_path, journal)
+        if not s_ok:
+            return _fail("ROLLBACK_JOURNAL_UNVERIFIED", detail=s_err, reverted_rewrites=reverted_rewrites, lock_precheck=lock_payload)
 
-    # Step 2: Reverse move actions.
     reverted_moves = 0
     for act in reversed(list(journal.get("moves", []))):  # type: ignore[arg-type]
         st_name = str(act.get("status", "PENDING"))
@@ -1538,72 +2177,66 @@ def run_refactor_tree(
         old_rel = str(act["old_rel"])
         new_rel = str(act["new_rel"])
         before_sha = str(act["before_sha256"])
-        bak_rel = backups_map.get(old_rel)
-        if old_rel in frozen_old_rels:
-            frozen_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "FROZEN_BY_REWRITE_CONFLICT"})
-            continue
+        old_fp, o_err = _safe_rel_path(root, old_rel)
+        new_fp, n_err = _safe_rel_path(root, new_rel)
+        if o_err is not None or old_fp is None or n_err is not None or new_fp is None:
+            return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", old_rel=old_rel, lock_precheck=lock_payload)
 
-        old_fp = root.joinpath(*old_rel.split("/"))
-        new_fp = root.joinpath(*new_rel.split("/"))
         old_exists = old_fp.exists() or is_reparse_or_link(old_fp)
         new_exists = new_fp.exists() or is_reparse_or_link(new_fp)
-
-        if not old_exists and not new_exists:
-            frozen_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "BOTH_PATHS_MISSING"})
-            continue
-
         if old_exists and new_exists:
-            o_raw, o_err = _read_regular_single_bytes(old_fp)
-            n_raw, n_err = _read_regular_single_bytes(new_fp)
+            o_raw, o_rerr = _read_regular_single_bytes(old_fp)
+            n_raw, n_rerr = _read_regular_single_bytes(new_fp)
             if (
-                o_err is None
-                and o_raw is not None
-                and sha256_bytes(o_raw) == before_sha
-                and n_err is None
-                and n_raw is not None
-                and sha256_bytes(n_raw) == before_sha
+                o_rerr is not None
+                or o_raw is None
+                or sha256_bytes(o_raw) != before_sha
+                or n_rerr is not None
+                or n_raw is None
+                or sha256_bytes(n_raw) != before_sha
             ):
-                try:
-                    new_fp.unlink()
-                    act["status"] = "ROLLED_BACK"
-                    reverted_moves += 1
-                except OSError:
-                    frozen_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "REMOVE_NEW_FAILED"})
-            else:
-                frozen_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "BOTH_PATHS_CONFLICT_PRESERVED"})
-            continue
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", old_rel=old_rel, lock_precheck=lock_payload)
+            try:
+                new_fp.unlink()
+            except OSError:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", old_rel=old_rel, lock_precheck=lock_payload)
+        elif old_exists and not new_exists:
+            o_raw, o_rerr = _read_regular_single_bytes(old_fp)
+            if o_rerr is not None or o_raw is None or sha256_bytes(o_raw) != before_sha:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", old_rel=old_rel, lock_precheck=lock_payload)
+        elif not old_exists and new_exists:
+            n_raw, n_rerr = _read_regular_single_bytes(new_fp)
+            if n_rerr is not None or n_raw is None or sha256_bytes(n_raw) != before_sha:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", old_rel=old_rel, lock_precheck=lock_payload)
+            old_fp.parent.mkdir(parents=True, exist_ok=True)
+            w_ok, w_err = write_new_exclusive(old_fp, n_raw, temp_prefix="rbm")
+            if not w_ok:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", detail=w_err, old_rel=old_rel, lock_precheck=lock_payload)
+            try:
+                new_fp.unlink()
+            except OSError:
+                return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", old_rel=old_rel, lock_precheck=lock_payload)
+        else:
+            return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", old_rel=old_rel, lock_precheck=lock_payload)
 
-        if old_exists and not new_exists:
-            o_raw, o_err = _read_regular_single_bytes(old_fp)
-            if o_err is None and o_raw is not None and sha256_bytes(o_raw) == before_sha:
-                act["status"] = "ROLLED_BACK"
-                reverted_moves += 1
-            else:
-                frozen_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "OLD_PATH_THIRD_PARTY_MODIFIED"})
-            continue
-
-        # Only new_fp exists: verify it still matches before_sha before restoring old_fp.
-        n_raw, n_err = _read_regular_single_bytes(new_fp)
-        if n_err is not None or n_raw is None or sha256_bytes(n_raw) != before_sha:
-            frozen_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "NEW_PATH_THIRD_PARTY_MODIFIED"})
-            continue
-        old_fp.parent.mkdir(parents=True, exist_ok=True)
-        w_ok, w_err = write_new_exclusive(old_fp, n_raw, temp_prefix="rbm")
-        if not w_ok:
-            frozen_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": w_err or "RESTORE_OLD_FAILED"})
-            continue
-        try:
-            new_fp.unlink()
-        except OSError:
-            frozen_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "REMOVE_NEW_FAILED"})
-            continue
         act["status"] = "ROLLED_BACK"
         reverted_moves += 1
+        journal["updated_at"] = _utc_now_iso()
+        s_ok, s_err = _save_journal(journal_path, journal)
+        if not s_ok:
+            return _fail(
+                "ROLLBACK_JOURNAL_UNVERIFIED",
+                detail=s_err,
+                reverted_moves=reverted_moves,
+                reverted_rewrites=reverted_rewrites,
+                lock_precheck=lock_payload,
+            )
 
-    # Step 3: Remove created V2 directories ONLY if strictly empty (reverse order).
     removed_dirs: list[str] = []
     for rel_d in reversed(list(journal.get("created_dirs", []))):  # type: ignore[arg-type]
-        dp = root.joinpath(*str(rel_d).split("/"))
+        dp, dp_err = _safe_rel_path(root, str(rel_d))
+        if dp_err is not None or dp is None:
+            continue
         is_emp, e_err = _is_dir_strictly_empty(dp)
         if e_err is None and is_emp:
             try:
@@ -1612,20 +2245,17 @@ def run_refactor_tree(
             except OSError:
                 pass
 
-    journal["phase"] = "ROLLBACK_CONFLICTS_FROZEN" if frozen_conflicts else "ROLLED_BACK"
+    journal["phase"] = "ROLLED_BACK"
     journal["updated_at"] = _utc_now_iso()
-    _save_journal(journal_path, journal)
-
-    if frozen_conflicts:
+    j_ok, j_err = _save_journal(journal_path, journal)
+    if not j_ok:
         return _fail(
-            "ROLLBACK_CONFLICTS_FROZEN",
-            mode="rollback",
-            batch_id=batch_id,
-            phase="ROLLBACK_CONFLICTS_FROZEN",
+            "ROLLBACK_JOURNAL_UNVERIFIED",
+            detail=j_err,
             reverted_moves=reverted_moves,
             reverted_rewrites=reverted_rewrites,
             removed_dirs_count=len(removed_dirs),
-            frozen_conflicts=frozen_conflicts,
+            lock_precheck=lock_payload,
         )
 
     return {
@@ -1638,4 +2268,5 @@ def run_refactor_tree(
         "reverted_moves": reverted_moves,
         "reverted_rewrites": reverted_rewrites,
         "removed_dirs_count": len(removed_dirs),
+        "lock_precheck": lock_payload,
     }, exit_code_for(PASS)

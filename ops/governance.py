@@ -33,6 +33,7 @@ from .layout import LAYOUT_LEGACY, LAYOUT_V2
 from .refactor import (
     V2_INIT_EXTRA_DIRS,
     _is_history_verbatim,
+    apply_known_template_field_conversions,
     map_legacy_rel_to_v2,
     rewrite_markdown_links_for_move,
 )
@@ -652,9 +653,14 @@ def _load_init_manifest(
             except UnicodeDecodeError:
                 return [], "SOURCE_TEMPLATE_UNREADABLE"
             has_bom = data.startswith(b"\xef\xbb\xbf")
-            new_text, _count = rewrite_markdown_links_for_move(text, old_vrel, new_vrel, move_map_folded)
-            if old_cf == "templates/personal-change.md":
-                new_text = new_text.replace("vault/personal/USER.md", "vault/01-Profile-个人档案/USER.md")
+            new_text, _count = rewrite_markdown_links_for_move(
+                text,
+                old_vrel,
+                new_vrel,
+                move_map_folded,
+                dir_mapper=lambda r: map_legacy_rel_to_v2(r, LAYOUT_LEGACY),
+            )
+            new_text = apply_known_template_field_conversions(old_vrel, new_text, LAYOUT_LEGACY)
             out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + new_text.encode("utf-8")
         dst_rel = f"vault/{new_vrel}"
         loaded.append((Path(*dst_rel.split("/")), out_bytes, _sha256_bytes(out_bytes)))

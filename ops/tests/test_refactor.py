@@ -264,7 +264,7 @@ class RefactorTreeTests(unittest.TestCase):
         self.assertTrue(stray.exists())
         stray.unlink()
 
-        # Clean batch 2 retires empty legacy roots
+        # Clean batch 2 retires empty legacy roots (completion is ONLY reported by verify)
         with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
             rt_ok, c_rt_ok = run_refactor_tree(
                 str(self.vault), str(self.wdir), str(self.bdir),
@@ -274,7 +274,7 @@ class RefactorTreeTests(unittest.TestCase):
             )
         self.assertEqual(c_rt_ok, 0, rt_ok)
         self.assertEqual(rt_ok["phase"], "APPLIED_COMPLETE")
-        self.assertTrue(rt_ok["migration_complete"])
+        self.assertFalse(rt_ok["migration_complete"])
 
         # 7) Final verify runs P3 ops lint and reports VERIFIED_COMPLETE
         vf2, c_vf2 = run_refactor_tree(
@@ -289,10 +289,12 @@ class RefactorTreeTests(unittest.TestCase):
         self.assertEqual(vf2["lint"]["status"], PASS)
 
         # 8) Full rollback restores exact original bytes
-        rb, c_rb = run_refactor_tree(
-            str(self.vault), str(self.wdir), str(self.bdir),
-            mode="rollback", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
-        )
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rb, c_rb = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="rollback", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
         self.assertEqual(c_rb, 0, rb)
         self.assertEqual(rb["reason"], "ROLLED_BACK")
         self.assertEqual(_snapshot_tree(self.vault), orig_snapshot)
@@ -345,10 +347,12 @@ class RefactorTreeTests(unittest.TestCase):
         self.assertFalse((cv / "10-项目").exists())
         self.assertFalse((cv / "01-Profile-个人档案" / "USER.md").exists())
 
-        rb, crb = run_refactor_tree(
-            str(cv), str(self.wdir), str(self.bdir),
-            mode="rollback", plan_path_str=str(plan_path), expected_plan_sha256=dr["plan_sha256"],
-        )
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rb, crb = run_refactor_tree(
+                str(cv), str(self.wdir), str(self.bdir),
+                mode="rollback", plan_path_str=str(plan_path), expected_plan_sha256=dr["plan_sha256"],
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
         self.assertEqual(crb, 0, rb)
         self.assertEqual(_snapshot_tree(cv), orig)
 
@@ -494,14 +498,16 @@ class RefactorTreeTests(unittest.TestCase):
         self.assertEqual(c_vi, 1)
         self.assertEqual(r_vi["reason"], "INTERRUPTED_OR_UNKNOWN_STATE")
 
-        r_rbi, c_rbi = run_refactor_tree(
-            str(self.vault), str(self.wdir), str(self.bdir),
-            mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=dr_cc["plan_sha256"],
-        )
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            r_rbi, c_rbi = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=dr_cc["plan_sha256"],
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
         self.assertEqual(c_rbi, 0, r_rbi)
         self.assertEqual(_snapshot_tree(self.vault), orig)
 
-        # 5) Fresh migration + third-party edit & old-path occupation -> rollback freezes conflicts
+        # 5) Fresh migration + third-party edit & old-path occupation -> rollback freezes WHOLE batch (zero mutation)
         wdir2 = self.work / "w2"
         bdir2 = self.work / "b2"
         wdir2.mkdir()
@@ -521,15 +527,19 @@ class RefactorTreeTests(unittest.TestCase):
         old_rp = self.vault / "projects" / "reading-plan.md"
         new_rp.write_text("THIRD_PARTY_EDIT\n", encoding="utf-8")
         old_rp.write_text("OCCUPIED_BY_OTHER\n", encoding="utf-8")
+        before_rb_snap = _snapshot_tree(self.vault)
 
-        r_cf, c_cf = run_refactor_tree(
-            str(self.vault), str(wdir2), str(bdir2),
-            mode="rollback", plan_path_str=str(plan2), expected_plan_sha256=dr2["plan_sha256"],
-        )
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            r_cf, c_cf = run_refactor_tree(
+                str(self.vault), str(wdir2), str(bdir2),
+                mode="rollback", plan_path_str=str(plan2), expected_plan_sha256=dr2["plan_sha256"],
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
         self.assertEqual(c_cf, 1)
         self.assertEqual(r_cf["reason"], "ROLLBACK_CONFLICTS_FROZEN")
-        self.assertEqual(new_rp.read_text(encoding="utf-8"), "THIRD_PARTY_EDIT\n")
-        self.assertEqual(old_rp.read_text(encoding="utf-8"), "OCCUPIED_BY_OTHER\n")
+        self.assertEqual(r_cf["reverted_moves"], 0)
+        self.assertEqual(r_cf["reverted_rewrites"], 0)
+        self.assertEqual(_snapshot_tree(self.vault), before_rb_snap)
 
     def test_cli_init_v2_and_refactor_tree_mutex(self) -> None:
         # Run CLI init from an isolated sibling package copy so target is strictly outside package root.
@@ -613,6 +623,410 @@ class RefactorTreeTests(unittest.TestCase):
         s1 = compute_plan_sha256(sample)
         s2 = compute_plan_sha256({**sample, "plan_sha256": "F" * 64})
         self.assertEqual(s1, s2)
+
+    def _run_batch1(self, vault: Path, wdir: Path, bdir: Path) -> tuple[dict[str, object], Path]:
+        dr, c_dr = run_refactor_tree(str(vault), str(wdir), str(bdir), approve_restricted_move=True)
+        self.assertEqual(c_dr, 0, dr)
+        self.assertTrue(dr["apply_ready"], dr)
+        plan_p = wdir / str(dr["plan_filename"])
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            ap1, c_ap1 = run_refactor_tree(
+                str(vault), str(wdir), str(bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=str(dr["plan_sha256"]),
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_ap1, 0, ap1)
+        self.assertFalse(ap1["migration_complete"])
+        return dr, plan_p
+
+    def test_review_31_all_backups_verified_and_completion_only_on_verify(self) -> None:
+        dr, plan_p = self._run_batch1(self.vault, self.wdir, self.bdir)
+        sha = str(dr["plan_sha256"])
+        batch_bdir = self.bdir / str(dr["batch_id"])
+        user_bak = batch_bdir / "personal" / "USER.md"
+        orig_bak = user_bak.read_bytes()
+
+        # Corrupt pure-move backup -> batch 2 and verify MUST fail without retiring anything
+        user_bak.write_bytes(b"CORRUPTED_BACKUP")
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_cor, c_cor = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_cor, 1)
+        self.assertEqual(rt_cor["reason"], "BACKUP_HASH_MISMATCH")
+        self.assertFalse(rt_cor["migration_complete"])
+        self.assertTrue((self.vault / "personal").is_dir())
+
+        vf_cor, cvf_cor = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            mode="verify", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+            today_str="2026-12-26",
+        )
+        self.assertEqual(cvf_cor, 1)
+        self.assertEqual(vf_cor["reason"], "BACKUP_HASH_MISMATCH")
+        self.assertFalse(vf_cor["migration_complete"])
+
+        # Missing pure-move backup -> BACKUP_MISSING
+        user_bak.unlink()
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_mis, c_mis = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_mis, 1)
+        self.assertEqual(rt_mis["reason"], "BACKUP_MISSING")
+        self.assertTrue((self.vault / "personal").is_dir())
+
+        # Restore backup -> batch 2 succeeds with migration_complete=False; verify flips to True
+        user_bak.write_bytes(orig_bak)
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_ok, c_ok = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_ok, 0, rt_ok)
+        self.assertFalse(rt_ok["migration_complete"])
+        vf_ok, cvf_ok = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            mode="verify", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+            today_str="2026-12-26",
+        )
+        self.assertEqual(cvf_ok, 0, vf_ok)
+        self.assertTrue(vf_ok["migration_complete"])
+
+    def test_review_32_rollback_preflight_freezes_entire_batch_zero_mutation(self) -> None:
+        dr, plan_p = self._run_batch1(self.vault, self.wdir, self.bdir)
+        sha = str(dr["plan_sha256"])
+
+        # Case A: third-party placeholder at old projects/community/README.md -> ZERO vault changes
+        placeholder = self.vault / "projects" / "community" / "README.md"
+        placeholder.write_text("THIRD_PARTY_PLACEHOLDER\n", encoding="utf-8")
+        snap_a = _snapshot_tree(self.vault)
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rb_a, c_a = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_a, 1)
+        self.assertEqual(rb_a["reason"], "ROLLBACK_CONFLICTS_FROZEN")
+        self.assertEqual(rb_a["reverted_moves"], 0)
+        self.assertEqual(rb_a["reverted_rewrites"], 0)
+        self.assertEqual(_snapshot_tree(self.vault), snap_a)
+        placeholder.unlink()
+
+        # Case B: third-party edit to AI-INDEX.md -> ZERO vault changes (no project moved back)
+        idx = self.vault / "AI-INDEX.md"
+        idx_orig = idx.read_bytes()
+        idx.write_bytes(idx_orig + b"\n<!-- third party -->\n")
+        snap_b = _snapshot_tree(self.vault)
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rb_b, c_b = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_b, 1)
+        self.assertEqual(rb_b["reason"], "ROLLBACK_CONFLICTS_FROZEN")
+        self.assertEqual(_snapshot_tree(self.vault), snap_b)
+
+    def test_review_33_retire_bound_to_plan_and_protects_late_and_hidden_dirs(self) -> None:
+        # Pre-existing empty dir MUST be retired cleanly and restored on rollback.
+        empty_orig = self.vault / "projects" / "empty-original"
+        empty_orig.mkdir()
+        dr, plan_p = self._run_batch1(self.vault, self.wdir, self.bdir)
+        sha = str(dr["plan_sha256"])
+        self.assertIn("projects/empty-original", dr["retirable_dirs"])
+
+        # Late-added empty dir and hidden empty dir MUST block retirement and survive untouched.
+        late = self.vault / "projects" / "late-empty"
+        hidden = self.vault / "projects" / ".cache"
+        late.mkdir()
+        hidden.mkdir()
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_blk, c_blk = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_blk, 1)
+        self.assertEqual(rt_blk["reason"], "LEGACY_ROOT_NOT_EMPTY")
+        self.assertTrue(late.is_dir())
+        self.assertTrue(hidden.is_dir())
+        self.assertTrue(empty_orig.is_dir())
+        late.rmdir()
+        hidden.rmdir()
+
+        # Now retire succeeds and rollback recreates projects/empty-original
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_ok, c_ok = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_ok, 0, rt_ok)
+        self.assertFalse(empty_orig.exists())
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rb, c_rb = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_rb, 0, rb)
+        self.assertTrue(empty_orig.is_dir())
+
+        # Hidden dir present BEFORE dry-run MUST mark legacy_roots_blocked and block batch 2
+        wdir2, bdir2 = self.work / "w33b", self.work / "b33b"
+        wdir2.mkdir()
+        bdir2.mkdir()
+        pre_hidden = self.vault / "projects" / ".hidden-keep"
+        pre_hidden.mkdir()
+        dr2, plan2 = self._run_batch1(self.vault, wdir2, bdir2)
+        self.assertTrue(dr2["legacy_roots_blocked"])
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_hb, c_hb = run_refactor_tree(
+                str(self.vault), str(wdir2), str(bdir2),
+                mode="apply", plan_path_str=str(plan2), expected_plan_sha256=str(dr2["plan_sha256"]),
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_hb, 1)
+        self.assertEqual(rt_hb["reason"], "LEGACY_ROOT_NOT_EMPTY")
+        self.assertTrue(pre_hidden.is_dir())
+
+    def test_review_34_journal_write_failure_never_reports_success_and_recovers_dirs(self) -> None:
+        empty_orig = self.vault / "projects" / "empty-original"
+        empty_orig.mkdir()
+        orig_snap = _snapshot_tree(self.vault)
+        dr, plan_p = self._run_batch1(self.vault, self.wdir, self.bdir)
+        sha = str(dr["plan_sha256"])
+        real_save = rf_mod._save_journal
+
+        # Fail final APPLIED_COMPLETE save in batch 2
+        def _fail_retire_complete(jp: Path, jdata: dict[str, object]):
+            if jdata.get("phase") == "APPLIED_COMPLETE":
+                return False, "DISK_FULL_SIM"
+            return real_save(jp, jdata)
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            with mock.patch.object(rf_mod, "_save_journal", side_effect=_fail_retire_complete):
+                rt_f, c_rtf = run_refactor_tree(
+                    str(self.vault), str(self.wdir), str(self.bdir),
+                    mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                    confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                    retire_empty_legacy_roots=True,
+                )
+        self.assertEqual(c_rtf, 1)
+        self.assertEqual(rt_f["reason"], "RETIRE_JOURNAL_UNVERIFIED")
+        self.assertFalse(empty_orig.exists())
+
+        vf_int, c_vfi = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            mode="verify", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+        )
+        self.assertEqual(c_vfi, 1)
+        self.assertEqual(vf_int["reason"], "INTERRUPTED_OR_UNKNOWN_STATE")
+
+        # Fail ROLLBACK_IN_PROGRESS start save -> ZERO vault mutation
+        snap_before_rb = _snapshot_tree(self.vault)
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            with mock.patch.object(rf_mod, "_save_journal", return_value=(False, "DISK_FULL_START")):
+                rb_s, c_rbs = run_refactor_tree(
+                    str(self.vault), str(self.wdir), str(self.bdir),
+                    mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                    confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                )
+        self.assertEqual(c_rbs, 1)
+        self.assertEqual(rb_s["reason"], "ROLLBACK_JOURNAL_WRITE_FAILED")
+        self.assertEqual(_snapshot_tree(self.vault), snap_before_rb)
+
+        # Fail final ROLLED_BACK save -> MUST report ROLLBACK_JOURNAL_UNVERIFIED (never PASS)
+        def _fail_rb_final(jp: Path, jdata: dict[str, object]):
+            if jdata.get("phase") == "ROLLED_BACK":
+                return False, "DISK_FULL_FINAL"
+            return real_save(jp, jdata)
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            with mock.patch.object(rf_mod, "_save_journal", side_effect=_fail_rb_final):
+                rb_f, c_rbf = run_refactor_tree(
+                    str(self.vault), str(self.wdir), str(self.bdir),
+                    mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                    confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                )
+        self.assertEqual(c_rbf, 1)
+        self.assertEqual(rb_f["reason"], "ROLLBACK_JOURNAL_UNVERIFIED")
+        self.assertTrue(empty_orig.is_dir())
+        self.assertEqual(_snapshot_tree(self.vault), orig_snap)
+
+    def test_review_35_dir_links_resolvability_and_template_parity_with_init_v2(self) -> None:
+        from ops.governance import run_init
+
+        probe = self.vault / "templates" / "probe.md"
+        probe.write_text("# Probe\n\n- [dir](../projects/)\n", encoding="utf-8")
+
+        # Broken rewritten link MUST trigger UNRESOLVED_REWRITTEN_LINK in dry-run
+        real_rw = rf_mod.rewrite_markdown_links_for_move
+
+        def _bad_rw(text: str, old_rel: str, new_rel: str, mm: dict[str, str], **kw):
+            if old_rel == "templates/probe.md":
+                return text.replace("../projects/", "../../nonexistent/target/"), 1
+            return real_rw(text, old_rel, new_rel, mm, **kw)
+
+        with mock.patch.object(rf_mod, "rewrite_markdown_links_for_move", side_effect=_bad_rw):
+            dr_bad, c_bad = run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir), approve_restricted_move=True)
+        self.assertEqual(c_bad, 0)
+        self.assertFalse(dr_bad["apply_ready"])
+        self.assertTrue(any(cf["code"] == "UNRESOLVED_REWRITTEN_LINK" for cf in dr_bad["conflicts"]), dr_bad["conflicts"])
+
+        # Normal migration rewrites [dir](../projects/) -> [dir](../../02-Projects-项目/) and updates personal-change.md
+        wdir_ok, bdir_ok = self.work / "w35", self.work / "b35"
+        wdir_ok.mkdir()
+        bdir_ok.mkdir()
+        dr, plan_p = self._run_batch1(self.vault, wdir_ok, bdir_ok)
+        sha = str(dr["plan_sha256"])
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_ok, c_ok = run_refactor_tree(
+                str(self.vault), str(wdir_ok), str(bdir_ok),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_ok, 0, rt_ok)
+        migrated_probe = (self.vault / "05-System-系统" / "Templates-模板" / "probe.md").read_text(encoding="utf-8")
+        self.assertIn("[dir](../../02-Projects-项目/)", migrated_probe)
+        self.assertTrue((self.vault / "02-Projects-项目").is_dir())
+
+        # Compare migrated personal-change.md byte-for-byte with init --layout v2
+        pkg_src = self.work / "pkg35"
+        pkg_src.mkdir()
+        shutil.copy2(REPO_ROOT / "SKILLS-INDEX.md", pkg_src / "SKILLS-INDEX.md")
+        shutil.copytree(REPO_ROOT / "vault", pkg_src / "vault")
+        shutil.copytree(REPO_ROOT / "skills", pkg_src / "skills")
+        init_out = self.work / "init35"
+        init_out.mkdir()
+        self.assertEqual(run_init(str(init_out), layout="v2", package_root=pkg_src)[1], 0)
+        mig_pc = (self.vault / "05-System-系统" / "Templates-模板" / "personal-change.md").read_bytes()
+        init_pc = (init_out / "vault" / "05-System-系统" / "Templates-模板" / "personal-change.md").read_bytes()
+        self.assertNotIn(b"vault/personal/USER.md", mig_pc)
+        self.assertEqual(mig_pc, init_pc)
+
+    def test_review_36_lock_unknown_and_rollback_confirmations_enforced(self) -> None:
+        dr, c_dr = run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir), approve_restricted_move=True)
+        self.assertEqual(c_dr, 0)
+        plan_p = self.wdir / str(dr["plan_filename"])
+        sha = str(dr["plan_sha256"])
+        orig_snap = _snapshot_tree(self.vault)
+
+        locks_unk = ({
+            "schema": 1,
+            "status": "UNKNOWN",
+            "reason": "UNSUPPORTED_PLATFORM",
+            "directory_lock_verified": False,
+            "manual_confirmation_required": True,
+            "counts": None,
+        }, 1)
+
+        # UNKNOWN blocks batch 1 apply
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=locks_unk):
+            ap_u, c_apu = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_apu, 1)
+        self.assertEqual(ap_u["reason"], "LOCK_STATUS_UNKNOWN_MANUAL_REVIEW")
+        self.assertEqual(_snapshot_tree(self.vault), orig_snap)
+
+        # Run batch 1 cleanly, then test batch 2 UNKNOWN and rollback no-confirm/WARN/UNKNOWN
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            self.assertEqual(
+                run_refactor_tree(
+                    str(self.vault), str(self.wdir), str(self.bdir),
+                    mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                    confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                )[1],
+                0,
+            )
+        post_b1_snap = _snapshot_tree(self.vault)
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=locks_unk):
+            rt_u, c_rtu = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_rtu, 1)
+        self.assertEqual(rt_u["reason"], "LOCK_STATUS_UNKNOWN_MANUAL_REVIEW")
+
+        with mock.patch.object(rf_mod, "run_check_locks", side_effect=AssertionError("lock check must not run without confirms")):
+            rb_nc, c_rbnc = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+            )
+        self.assertEqual(c_rbnc, 1)
+        self.assertEqual(rb_nc["reason"], "CONFIRMATIONS_REQUIRED")
+        self.assertEqual(_snapshot_tree(self.vault), post_b1_snap)
+
+        for bad_lock, exp_reason in ((_locks_warn(), "WATCHED_PROCESS_ACTIVE"), (locks_unk, "LOCK_STATUS_UNKNOWN_MANUAL_REVIEW")):
+            with mock.patch.object(rf_mod, "run_check_locks", return_value=bad_lock):
+                rb_l, c_rbl = run_refactor_tree(
+                    str(self.vault), str(self.wdir), str(self.bdir),
+                    mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                    confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                )
+            self.assertEqual(c_rbl, 1)
+            self.assertEqual(rb_l["reason"], exp_reason)
+            self.assertEqual(_snapshot_tree(self.vault), post_b1_snap)
+
+    def test_review_37_parent_swapped_to_junction_between_calls_rejected(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows junction test requires Windows")
+        dr, plan_p = self._run_batch1(self.vault, self.wdir, self.bdir)
+        sha = str(dr["plan_sha256"])
+
+        # Replace empty legacy root `projects` with a junction to an outside sentinel dir.
+        sentinel_dir = self.work / "sentinel-outside"
+        sentinel_dir.mkdir()
+        sentinel_file = sentinel_dir / "keep.txt"
+        sentinel_file.write_bytes(b"SENTINEL_UNTOUCHED")
+        before_mtime = sentinel_file.stat().st_mtime_ns
+        proj_root = self.vault / "projects"
+        shutil.rmtree(proj_root)
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(proj_root), str(sentinel_dir)], capture_output=True, text=True)
+        if mk.returncode != 0:
+            sentinel_dir.mkdir(exist_ok=True)
+            self.skipTest(f"mklink /J unavailable: {mk.returncode}")
+        try:
+            with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+                rt_j, c_rtj = run_refactor_tree(
+                    str(self.vault), str(self.wdir), str(self.bdir),
+                    mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                    confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                    retire_empty_legacy_roots=True,
+                )
+                rb_j, c_rbj = run_refactor_tree(
+                    str(self.vault), str(self.wdir), str(self.bdir),
+                    mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                    confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                )
+            self.assertEqual(c_rbj, 1)
+            self.assertEqual(rb_j["reason"], "ROLLBACK_CONFLICTS_FROZEN")
+            self.assertEqual(c_rtj, 1)
+            self.assertEqual(rt_j["reason"], "UNSAFE_LINK_DETECTED")
+            self.assertEqual(sentinel_file.read_bytes(), b"SENTINEL_UNTOUCHED")
+            self.assertEqual(sentinel_file.stat().st_mtime_ns, before_mtime)
+        finally:
+            subprocess.run(["cmd", "/c", "rmdir", str(proj_root)], capture_output=True)
 
 
 if __name__ == "__main__":
