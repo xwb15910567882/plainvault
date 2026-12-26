@@ -7,6 +7,6 @@
 1. [AGENTS.md](AGENTS.md)（根入口与红线）
 2. [AI-POLICY.md](AI-POLICY.md)（通用治理、L0–L3 隐私边界与读写安全）
 3. [AI-INDEX.md](AI-INDEX.md)（唯一权威导航索引）
-4. 目标项目入口（单页项目只读项目页；拆分项目读 `README.md`、`CURRENT.md`，按需再读 `DECISIONS.md`）
+4. 项目任务读目标项目入口（单页项目只读项目页；拆分项目读 `README.md`、`CURRENT.md`，按需再读 `DECISIONS.md`）。如明确获准且确需本人背景而当前上下文不足，按 AGENTS 中个人档案接入规则先读 L1 标题地图，再取最小所需栏目。
 
 普通问答不加载本库。文件存在不等于客户端已自动加载，也不等于自动授予写入、外发或删除权限。

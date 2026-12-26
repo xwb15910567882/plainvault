@@ -1,7 +1,9 @@
 # 知识库根入口（AGENTS）
 
 本文件是 `vault/` 唯一根入口。普通问答不加载本库；处理本库任务时按序按需读（首轮 3–5 份）：
-`AGENTS.md` → [AI-POLICY.md](AI-POLICY.md) → [AI-INDEX.md](AI-INDEX.md) → 目标项目入口。
+`AGENTS.md` → [AI-POLICY.md](AI-POLICY.md) → [AI-INDEX.md](AI-INDEX.md)；接续项目时再定位目标项目入口。
+
+**个人档案接入**：首次接入或更换助手，只有用户明确要求了解本人、或当前授权任务确需个人背景而上下文不足时，才从索引定位单一 `USER.md`。先只读 L1 标题地图，再按需取 1–2 个精确栏目；证据不足才扩大必要范围。优先使用 `ops read-user` 的受控读取；禁止全文、猜测分级、把 L2 内容交给模型。无局部读取能力或权限时请用户提供最小脱敏片段并标 `MANUAL_CONTEXT`。
 
 ## 五条红线
 

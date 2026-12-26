@@ -17,11 +17,11 @@
 - status: approved
 - dependencies: 无脚本或第三方运行依赖；可选配合 `ops` / `offline` Python 3.12 标准库工具使用
 - network_access: none
-- data_access: 仅按需读取当前获准目录内的规则、索引与项目入口
+- data_access: 仅按需读取当前获准目录内的规则、索引、项目入口及当次授权必要的个人档案 L1 小节
 - last_reviewed: 2026-12-26
 - license: MIT
 - path: skills/knowledge-system-workflow/SKILL.md
-- checksum: C31F840C3C1E6B131FA06A980B6D785001DAFA9F4C6E4878896A090D0D4CCA93
+- checksum: 6F5115E5B5CFB10D533C343FA512539A54ECB7FD6A5DEBF8142DA312D756BAC6
 
 ## project-governance-workflow
 

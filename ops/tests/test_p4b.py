@@ -73,7 +73,7 @@ class P4bTests(unittest.TestCase):
         p_map, c_map = run_read_user(str(self.vault))
         self.assertEqual(c_map, 0, p_map)
         self.assertEqual(p_map["status"], PASS)
-        self.assertEqual(p_map["l1_map"], ["工作语言与输出偏好", "常用工作节奏", "长期关注主题"])
+        self.assertEqual(p_map["l1_map"], sorted(["工作语言与输出偏好", "常用工作节奏", "长期关注主题", "非敏感个人背景", "AI使用习惯", "工作方式与协作偏好"]))
         self.assertNotIn(self.l2_sentinel, json.dumps(p_map, ensure_ascii=False))
         self.assertNotIn("中文（虚构占位）", json.dumps(p_map, ensure_ascii=False))
 

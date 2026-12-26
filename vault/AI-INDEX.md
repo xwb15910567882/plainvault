@@ -20,7 +20,7 @@
 - G2 收件说明：[inbox/README.md](inbox/README.md)
 - 随手记单页：[inbox/quick-notes.md](inbox/quick-notes.md)
 - G2 只读分流示例：[inbox/triage-demo.md](inbox/triage-demo.md)
-- 个人事实隔离区占位：[personal/USER.md](personal/USER.md)（仅结构示例，不含真实个人资料）
+- 个人长期资料入口：[personal/USER.md](personal/USER.md)（仅虚构示例与结构占位；已获准且确需本人背景时，先读 L1 标题地图，再按需读精确栏目，非全文）
 
 ## 4. 通用模板
 
@@ -33,6 +33,7 @@
 | 学习笔记 | [learning-note.md](templates/learning-note.md) | 结构化概念梳理与复习 |
 | 资料摘录 | [reference-excerpt.md](templates/reference-excerpt.md) | 外部资料摘要、观点与个人判断 |
 | 每周复盘 | [weekly-review.md](templates/weekly-review.md) | 周期性事实回顾与下周三件事 |
+| 个人资料改动单 | [personal-change.md](templates/personal-change.md) | 主动提报或整理长期候选，保留出处并人工逐项确认；不自动入档 |
 
 ## 5. 配套技能（通用适配版）
 

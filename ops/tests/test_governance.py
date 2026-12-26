@@ -489,7 +489,7 @@ class GovernanceTests(unittest.TestCase):
         ru_res, ru_code = run_read_user(str(v_root), requested_layout="v2")
         self.assertEqual(ru_code, 0, ru_res)
         self.assertEqual(ru_res["status"], PASS)
-        self.assertEqual(len(ru_res["l1_map"]), 3)
+        self.assertEqual(ru_res["l1_map"], sorted(["工作语言与输出偏好", "常用工作节奏", "长期关注主题", "非敏感个人背景", "AI使用习惯", "工作方式与协作偏好"]))
 
         lint_res, lint_code = run_lint(str(v_root), requested_layout="v2", gate=True, today_str="2026-12-26")
         self.assertEqual(lint_code, 0, lint_res)
