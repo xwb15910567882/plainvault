@@ -61,6 +61,8 @@ class LayoutTests(unittest.TestCase):
         res = detect_layout(str(REPO_ROOT / "vault"))
         self.assertEqual(res["status"], PASS)
         self.assertEqual(res["layout"], LAYOUT_LEGACY)
+        self.assertTrue(res["index_present"])
+        self.assertTrue(res["entry_ready"])
         self.assertEqual(res["user_file"], "personal/USER.md")
         projs = {p["id"]: p for p in res["projects"]}
         self.assertEqual(set(projs.keys()), {"community", "reading-plan"})
@@ -193,6 +195,211 @@ class LayoutTests(unittest.TestCase):
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True)
                 self.assertFalse(junc.exists())
+
+    def test_frozen_status_and_heading_hierarchy(self) -> None:
+        # Counterexample 1a: "frozen" inside link path MUST stay active
+        projs, diags = parse_index_projects("[普通](projects/frozen-demo.md)\n", LAYOUT_LEGACY)
+        self.assertEqual(diags, [])
+        self.assertEqual(len(projs), 1)
+        self.assertEqual(projs[0]["id"], "frozen-demo")
+        self.assertEqual(projs[0]["status"], "active")
+
+        # Counterexample 1b: subheading under `## 冻结项目` inherits frozen until peer/higher heading
+        text_hier = (
+            "## 冻结项目\n"
+            "### 子组\n"
+            "[p](projects/p.md)\n"
+            "#### 更深子组\n"
+            "- [p2](projects/p2.md)\n"
+            "### 冻结项目\n"
+            "- [p3](projects/p3.md)\n"
+            "### 另一子组\n"
+            "- [p4](projects/p4.md)\n"
+            "## 活跃项目\n"
+            "- [q](projects/q.md)\n"
+            "## 冻结项目\n"
+            "- [r](projects/r.md)\n"
+            "# 总览\n"
+            "- [s](projects/s.md)\n"
+        )
+        projs_h, diags_h = parse_index_projects(text_hier, LAYOUT_LEGACY)
+        self.assertEqual(diags_h, [])
+        by_id = {p["id"]: p["status"] for p in projs_h}
+        self.assertEqual(
+            by_id,
+            {
+                "p": "frozen",
+                "p2": "frozen",
+                "p3": "frozen",
+                "p4": "frozen",
+                "q": "active",
+                "r": "frozen",
+                "s": "active",
+            },
+        )
+
+        # Explicit row markers & table cell vs prose/exception keywords
+        text_markers = (
+            "- [m1](projects/m1.md) 状态: 冻结\n"
+            "- [m2](projects/m2.md) status: frozen\n"
+            "| 表格冻结 | 单页 | [m3](projects/m3.md) | 冻结 |\n"
+            "| 表格活跃 | 单页 | [a1](projects/a1.md) | 活跃 | 例外：历史曾称 frozen |\n"
+            "- [a2](projects/a2.md) 说明：非 frozen 项目\n"
+            "- [a3](projects/a3.md) 例外：状态: 冻结（仅历史别名）\n"
+            "## 6. 冻结项目与例外声明约定\n"
+            "- [a4](projects/a4.md)\n"
+        )
+        projs_m, diags_m = parse_index_projects(text_markers, LAYOUT_LEGACY)
+        self.assertEqual(diags_m, [])
+        self.assertEqual(
+            {p["id"]: p["status"] for p in projs_m},
+            {
+                "m1": "frozen",
+                "m2": "frozen",
+                "m3": "frozen",
+                "a1": "active",
+                "a2": "active",
+                "a3": "active",
+                "a4": "active",
+            },
+        )
+
+    def test_registration_conflicts_duplicate_ids_and_code_fences(self) -> None:
+        # Order-independent active/frozen conflict
+        fwd = "[p](projects/p.md)\n[p](projects/p.md) 状态: 冻结\n"
+        rev = "[p](projects/p.md) 状态: 冻结\n[p](projects/p.md)\n"
+        p_fwd, d_fwd = parse_index_projects(fwd, LAYOUT_LEGACY)
+        p_rev, d_rev = parse_index_projects(rev, LAYOUT_LEGACY)
+        self.assertEqual(p_fwd, [])
+        self.assertEqual(p_rev, [])
+        self.assertEqual(d_fwd, d_rev)
+        self.assertEqual(d_fwd[0]["code"], "INDEX_REGISTRATION_CONFLICT")
+
+        # Exception conflict in both orders
+        exc_fwd = "- [e](projects/e.md) 例外：A\n- [e](projects/e.md) 例外：B\n"
+        exc_rev = "- [e](projects/e.md) 例外：B\n- [e](projects/e.md) 例外：A\n"
+        pe_f, de_f = parse_index_projects(exc_fwd, LAYOUT_LEGACY)
+        pe_r, de_r = parse_index_projects(exc_rev, LAYOUT_LEGACY)
+        self.assertEqual(pe_f, [])
+        self.assertEqual(pe_r, [])
+        self.assertEqual(de_f, de_r)
+        self.assertEqual(de_f[0]["code"], "INDEX_REGISTRATION_CONFLICT")
+
+        # One ID mapped to both single-page and split entry (same line & separate lines, both orders)
+        same_line = "[s](projects/demo.md) [p](projects/demo/README.md)\n"
+        same_line_rev = "[p](projects/demo/README.md) [s](projects/demo.md)\n"
+        sep_lines = "[s](projects/demo.md)\n[p](projects/demo/README.md)\n"
+        sep_lines_rev = "[p](projects/demo/README.md)\n[s](projects/demo.md)\n"
+        for text in (same_line, same_line_rev, sep_lines, sep_lines_rev):
+            ps, ds = parse_index_projects(text, LAYOUT_LEGACY)
+            self.assertEqual(ps, [], text)
+            self.assertEqual(len(ds), 1, text)
+            self.assertEqual(ds[0]["code"], "INDEX_REGISTRATION_CONFLICT")
+            self.assertEqual(ds[0]["entries"], ["projects/demo.md", "projects/demo/README.md"])
+
+        # detect_layout must FAIL on registration conflicts
+        for idx_name, content in (("conflict-status", fwd), ("conflict-id", same_line), ("conflict-exc", exc_fwd)):
+            v = self.work / idx_name
+            (v / "projects").mkdir(parents=True)
+            (v / "AI-INDEX.md").write_text(content, encoding="utf-8")
+            res = detect_layout(str(v))
+            self.assertEqual(res["status"], FAIL, idx_name)
+            self.assertEqual(res["reason"], "INDEX_REGISTRATION_CONFLICT", idx_name)
+            self.assertTrue(res["index_present"])
+            self.assertFalse(res["entry_ready"])
+
+        # Identical duplicate deduplicates cleanly
+        dup_ok, dup_diags = parse_index_projects(
+            "- [ok](projects/ok.md)\n- [ok](projects/ok.md)\n",
+            LAYOUT_LEGACY,
+        )
+        self.assertEqual(dup_diags, [])
+        self.assertEqual([p["id"] for p in dup_ok], ["ok"])
+
+        # Fenced code blocks (` ``` ` and `~~~`) and inline code are ignored; real table/list retained
+        fenced = (
+            "```markdown\n"
+            "- [fake1](projects/fake1.md)\n"
+            "| 假项目 | 单页 | [fake2](projects/fake2.md) |\n"
+            "```\n"
+            "~~~\n"
+            "[fake3](projects/fake3/README.md)\n"
+            "~~~\n"
+            "说明示例：`[fake4](projects/fake4.md)` 不应登记。\n"
+            "| 真实表格 | 拆分 | [real1](projects/real1/README.md) | [状态](projects/real1/CURRENT.md) |\n"
+            "- [真实列表](projects/real2.md)\n"
+        )
+        pf, df = parse_index_projects(fenced, LAYOUT_LEGACY)
+        self.assertEqual(df, [])
+        self.assertEqual([p["id"] for p in pf], ["real1", "real2"])
+
+    def test_cross_layout_status_links_and_valid_pairing(self) -> None:
+        bad_pair = "[p](projects/p/README.md) [状态](10-项目/p/CURRENT.md)\n"
+        ps, ds = parse_index_projects(bad_pair, LAYOUT_LEGACY)
+        self.assertEqual(ps, [])
+        self.assertTrue(any(d["code"] == "INDEX_LAYOUT_MISMATCH" for d in ds))
+
+        v = self.work / "cross-status-link"
+        (v / "projects").mkdir(parents=True)
+        (v / "AI-INDEX.md").write_text(bad_pair, encoding="utf-8")
+        for kwargs in ({}, {"requested": "legacy"}, {"legacy_only": True}):
+            res = detect_layout(str(v), **kwargs)
+            self.assertEqual(res["status"], FAIL, kwargs)
+            self.assertEqual(res["reason"], "INDEX_LAYOUT_MISMATCH", kwargs)
+            self.assertTrue(res["index_present"])
+            self.assertFalse(res["entry_ready"])
+
+        # Valid same-layout pairing, single-page "同左", and non-project doc links ignored
+        good_text = (
+            "- [规范](AGENTS.md)\n"
+            "- [收件](inbox/README.md)\n"
+            "- [手册](../docs/workflow.md)\n"
+            "| 拆分表 | 拆分 | [p](projects/p/README.md) | [状态](projects/p/CURRENT.md) |\n"
+            "- [q](projects/q/README.md) [状态](projects/q/CURRENT.md)\n"
+            "| 单页表 | 单页 | [r](projects/r.md) | 同左（单页承载） |\n"
+        )
+        pg, dg = parse_index_projects(good_text, LAYOUT_LEGACY)
+        self.assertEqual(dg, [])
+        by_id = {p["id"]: p for p in pg}
+        self.assertEqual(set(by_id.keys()), {"p", "q", "r"})
+        self.assertEqual(by_id["p"]["current"], "projects/p/CURRENT.md")
+        self.assertEqual(by_id["q"]["current"], "projects/q/CURRENT.md")
+        self.assertEqual(by_id["r"]["current"], "projects/r.md")
+
+        # Same-layout invalid status link pairing must block as INDEX_REGISTRATION_CONFLICT
+        for label, bad_same in (
+            ("wrong-slug", "[p](projects/p/README.md) [状态](projects/other/CURRENT.md)\n"),
+            ("single-with-current", "[r](projects/r.md) [状态](projects/r/CURRENT.md)\n"),
+        ):
+            pv = self.work / f"bad-pair-{label}"
+            (pv / "projects").mkdir(parents=True)
+            (pv / "AI-INDEX.md").write_text(bad_same, encoding="utf-8")
+            res_bp = detect_layout(str(pv))
+            self.assertEqual(res_bp["status"], FAIL, label)
+            self.assertEqual(res_bp["reason"], "INDEX_REGISTRATION_CONFLICT", label)
+            self.assertEqual(res_bp["projects"], [], label)
+
+    def test_missing_index_vs_valid_empty_index(self) -> None:
+        no_idx = self.work / "no-index"
+        (no_idx / "projects").mkdir(parents=True)
+        res_miss = detect_layout(str(no_idx))
+        self.assertEqual(res_miss["status"], PASS)
+        self.assertEqual(res_miss["reason"], "OK_LAYOUT_ONLY_INDEX_MISSING")
+        self.assertFalse(res_miss["index_present"])
+        self.assertFalse(res_miss["entry_ready"])
+        self.assertEqual(res_miss["projects"], [])
+        self.assertTrue(any(d["code"] == "INDEX_MISSING" for d in res_miss["diagnostics"]))
+
+        empty_idx = self.work / "empty-index"
+        (empty_idx / "projects").mkdir(parents=True)
+        (empty_idx / "AI-INDEX.md").write_text("# 空索引\n\n暂无项目。\n", encoding="utf-8")
+        res_empty = detect_layout(str(empty_idx))
+        self.assertEqual(res_empty["status"], PASS)
+        self.assertEqual(res_empty["reason"], "OK")
+        self.assertTrue(res_empty["index_present"])
+        self.assertTrue(res_empty["entry_ready"])
+        self.assertEqual(res_empty["projects"], [])
+        self.assertFalse(any(d["code"] == "INDEX_MISSING" for d in res_empty["diagnostics"]))
 
 
 if __name__ == "__main__":

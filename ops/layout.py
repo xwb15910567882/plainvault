@@ -5,6 +5,15 @@ Contract rules:
   never scans the whole vault, never auto-merges or silently falls back on dual roots.
 - Supported layouts: `legacy-public` (CLI alias `legacy`), `classic`, and `v2`.
 - Actual content reads beyond `AI-INDEX.md` and writes/migrations belong to P4a/P2b/P3.
+
+Stage boundary:
+- P2a real-disk probing is strictly limited to synthetic verification. Until P4a wires
+  shared restricted reads, hardlink rejection (`st_nlink > 1`), and post-walk secondary
+  checks, this module MUST NOT be used to operate on a real vault.
+- When `AI-INDEX.md` is absent, `detect_layout` reports layout recognition only
+  (`index_present=False`, `entry_ready=False`, `reason="OK_LAYOUT_ONLY_INDEX_MISSING"`,
+  diagnostic `INDEX_MISSING`). Absence is NOT a valid empty registration, and callers
+  whose operations depend on the index MUST require `entry_ready is True`.
 """
 
 from __future__ import annotations
@@ -99,10 +108,23 @@ _FAMILY_DIR_SETS: dict[str, dict[str, str]] = {
 }
 
 _MAX_INDEX_BYTES = 2 * 1024 * 1024
-_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_HEADING_PREFIX_RE = re.compile(r"^\d+(?:\.\d+)*\s*[.、)\]]?\s*")
+_HEADING_TRAILING_PAREN_RE = re.compile(r"(?:（[^）]*）|\([^)]*\))\s*$")
+_FROZEN_HEADING_RE = re.compile(
+    r"^(?:已?冻结(?:项目|列表|区)?|frozen(?:\s+projects?)?)$",
+    re.IGNORECASE,
+)
+_EXPLICIT_FROZEN_MARKER_RE = re.compile(
+    r"(?:状态|\bstatus)\s*[:：]\s*(?:已?冻结|frozen\b)",
+    re.IGNORECASE,
+)
+_FROZEN_CELL_RE = re.compile(r"^(?:已?冻结|frozen)$", re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+_INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_TABLE_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
 _EXCEPTION_RE = re.compile(r"(?:例外|exception)\s*[:：]\s*([^|；;\n]+)", re.IGNORECASE)
-_FROZEN_WORDS = ("冻结", "frozen")
 
 _PROJECT_ROOT_TO_LAYOUT: tuple[tuple[str, str], ...] = (
     ("02-Projects-项目", LAYOUT_V2),
@@ -150,9 +172,41 @@ def layout_user_file(layout: str) -> str | None:
     return None
 
 
-def _is_frozen_text(text: str) -> bool:
-    low = text.casefold()
-    return any(tok in low for tok in _FROZEN_WORDS)
+def _is_frozen_heading(title: str) -> bool:
+    """Match only agreed frozen-section headings (not general policy headings)."""
+    cleaned = _HEADING_PREFIX_RE.sub("", title.strip())
+    while True:
+        stripped = _HEADING_TRAILING_PAREN_RE.sub("", cleaned).strip()
+        if stripped == cleaned:
+            break
+        cleaned = stripped
+    return bool(_FROZEN_HEADING_RE.match(cleaned))
+
+
+def _strip_non_status_spans(text: str) -> str:
+    """Remove inline code, Markdown links, and exception clauses before status matching."""
+    cleaned = _INLINE_CODE_RE.sub(" ", text)
+    cleaned = _MD_LINK_RE.sub(" ", cleaned)
+    cleaned = _EXCEPTION_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _has_explicit_frozen_status(line: str) -> bool:
+    """Check explicit frozen status cells or markers only; never scan URLs/prose/exceptions."""
+    if line.startswith("|"):
+        for raw_cell in line.strip("|").split("|"):
+            cell = _strip_non_status_spans(raw_cell).strip()
+            if _FROZEN_CELL_RE.match(cell) or _EXPLICIT_FROZEN_MARKER_RE.search(cell):
+                return True
+        return False
+    return bool(_EXPLICIT_FROZEN_MARKER_RE.search(_strip_non_status_spans(line)))
+
+
+def _is_table_separator_line(line: str) -> bool:
+    if not line.startswith("|"):
+        return False
+    cells = [c.strip() for c in line.strip("|").split("|")]
+    return bool(cells) and all(_TABLE_SEP_CELL_RE.match(c) for c in cells if c)
 
 
 def _clean_index_link(raw_target: str) -> str | None:
@@ -176,19 +230,35 @@ def _clean_index_link(raw_target: str) -> str | None:
     return "/".join(parts)
 
 
-def _match_project_entry(rel_posix: str) -> tuple[str, str, str, str] | None:
-    """Match a normalized vault-relative link to `(layout, slug, kind, current_rel)`."""
+def _classify_project_link(rel_posix: str) -> tuple[str, str, str, str] | None:
+    """Classify a link under any layout's project root as `(layout, slug, role, rel_posix)`.
+
+    Roles: `split_entry`, `single_entry`, `status_link`, `other_project_link`.
+    Ordinary non-project document links return None.
+    """
     parts = rel_posix.split("/")
     for root_name, lay in _PROJECT_ROOT_TO_LAYOUT:
         if parts[0] != root_name:
             continue
-        if len(parts) == 3 and parts[2] == "README.md":
-            slug = parts[1]
-            return lay, slug, "split", f"{root_name}/{slug}/CURRENT.md"
+        if len(parts) == 3 and parts[2].casefold() == "readme.md":
+            return lay, parts[1], "split_entry", rel_posix
+        if len(parts) == 3 and parts[2].casefold() == "current.md":
+            return lay, parts[1], "status_link", rel_posix
         if len(parts) == 2 and parts[1].casefold().endswith(".md") and parts[1].casefold() != "readme.md":
-            slug = parts[1][:-3]
-            return lay, slug, "single", rel_posix
+            return lay, parts[1][:-3], "single_entry", rel_posix
+        if len(parts) >= 2:
+            return lay, parts[1], "other_project_link", rel_posix
     return None
+
+
+def _registration_signature(rec: dict[str, object]) -> tuple[object, ...]:
+    return (
+        rec["entry"],
+        rec["kind"],
+        rec["status"],
+        rec["current"],
+        tuple(rec["exceptions"]),  # type: ignore[arg-type]
+    )
 
 
 def parse_index_projects(
@@ -196,73 +266,173 @@ def parse_index_projects(
     layout: str,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """Pure parser extracting registered projects and layout diagnostics from AI-INDEX.md."""
-    projects: list[dict[str, object]] = []
+    records_by_id: dict[str, dict[str, object]] = {}
+    conflicted_ids: set[str] = set()
     diagnostics: list[dict[str, object]] = []
-    seen_entries: set[str] = set()
-    in_frozen_section = False
+    frozen_heading_level: int | None = None
+    active_fence: tuple[str, int] | None = None
+
+    def _mark_conflict(slug: str, diag: dict[str, object]) -> None:
+        id_key = slug.casefold()
+        conflicted_ids.add(id_key)
+        records_by_id.pop(id_key, None)
+        diagnostics.append(diag)
 
     for raw_line in index_text.splitlines():
         line = raw_line.strip()
+        if active_fence is not None:
+            fence_char, fence_len = active_fence
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
+                active_fence = None
+            continue
         if not line:
             continue
-        m_head = _HEADING_RE.match(line)
-        if m_head:
-            in_frozen_section = _is_frozen_text(m_head.group(1))
+        m_fence = _FENCE_OPEN_RE.match(line)
+        if m_fence:
+            marker = m_fence.group(1)
+            active_fence = (marker[0], len(marker))
             continue
 
-        row_status = "frozen" if (in_frozen_section or _is_frozen_text(line)) else "active"
-        # Distinguish explicit "active" marker in a table row only if not in a frozen section.
-        if not in_frozen_section and re.search(r"(?:非冻结|活跃|active)", line, re.IGNORECASE) and not re.search(
-            r"(?:已冻结|状态\s*[:：|]\s*冻结|\|\s*冻结\s*\||\bfrozen\b)", line, re.IGNORECASE
-        ):
-            row_status = "active"
+        m_head = _HEADING_RE.match(line)
+        if m_head:
+            level = len(m_head.group(1))
+            title = m_head.group(2)
+            if frozen_heading_level is not None and level <= frozen_heading_level:
+                frozen_heading_level = None
+            if frozen_heading_level is None and _is_frozen_heading(title):
+                frozen_heading_level = level
+            continue
 
-        exc_match = _EXCEPTION_RE.search(line)
+        if _is_table_separator_line(line):
+            continue
+
+        scan_line = _INLINE_CODE_RE.sub(" ", line)
+        matched_links: list[tuple[str, str, str, str, str]] = []
+        for m_link in _MD_LINK_RE.finditer(scan_line):
+            link_label = m_link.group(1).strip()
+            rel_posix = _clean_index_link(m_link.group(2))
+            if rel_posix is None:
+                continue
+            classified = _classify_project_link(rel_posix)
+            if classified is None:
+                continue
+            link_layout, slug, role, norm_rel = classified
+            matched_links.append((link_layout, slug, role, norm_rel, link_label))
+
+        if not matched_links:
+            continue
+
+        # Validate EVERY project-root link on the row (entries AND explicit CURRENT.md links)
+        # before building any project record.
+        row_layout_mismatch = False
+        for link_layout, _slug, role, norm_rel, _label in matched_links:
+            if link_layout != layout:
+                row_layout_mismatch = True
+                diagnostics.append(
+                    {
+                        "code": "INDEX_LAYOUT_MISMATCH",
+                        "entry": norm_rel,
+                        "expected_layout": layout,
+                        "found_layout": link_layout,
+                        "role": role,
+                    }
+                )
+        if row_layout_mismatch:
+            continue
+
+        entry_links = [item for item in matched_links if item[2] in ("split_entry", "single_entry")]
+        status_links = [item for item in matched_links if item[2] == "status_link"]
+        if not entry_links:
+            continue
+
+        status_by_slug: dict[str, str] = {}
+        pairing_conflict = False
+        if status_links:
+            if len(entry_links) == 1:
+                _e_lay, e_slug, e_role, e_rel, _e_label = entry_links[0]
+                e_key = e_slug.casefold()
+                for _s_lay, s_slug, _s_role, s_rel, _s_label in status_links:
+                    if e_role != "split_entry" or s_slug.casefold() != e_key:
+                        pairing_conflict = True
+                        _mark_conflict(
+                            e_slug,
+                            {
+                                "code": "INDEX_REGISTRATION_CONFLICT",
+                                "id": e_slug,
+                                "detail": "invalid_status_link_pairing",
+                                "entries": sorted({e_rel, s_rel}),
+                            },
+                        )
+                    else:
+                        status_by_slug[e_key] = s_rel
+            else:
+                split_entries_by_key: dict[str, tuple[str, str]] = {}
+                for _e_lay, e_slug, e_role, e_rel, _e_label in entry_links:
+                    if e_role == "split_entry":
+                        split_entries_by_key[e_slug.casefold()] = (e_slug, e_rel)
+                for _s_lay, s_slug, _s_role, s_rel, _s_label in status_links:
+                    s_key = s_slug.casefold()
+                    target = split_entries_by_key.get(s_key)
+                    if target is None:
+                        pairing_conflict = True
+                        _mark_conflict(
+                            s_slug,
+                            {
+                                "code": "INDEX_REGISTRATION_CONFLICT",
+                                "id": s_slug,
+                                "detail": "invalid_status_link_pairing",
+                                "entries": sorted({s_rel}),
+                            },
+                        )
+                    else:
+                        status_by_slug[s_key] = s_rel
+        if pairing_conflict:
+            continue
+
+        row_status = "frozen" if (frozen_heading_level is not None or _has_explicit_frozen_status(line)) else "active"
+        exc_match = _EXCEPTION_RE.search(scan_line)
         exceptions = [exc_match.group(1).strip()] if exc_match else []
 
-        # Track table name when present (`| name | ... |`).
         display_name: str | None = None
         if line.startswith("|"):
             cols = [c.strip() for c in line.strip("|").split("|")]
             if cols and cols[0] and not cols[0].startswith("---"):
                 display_name = cols[0]
 
-        for m_link in _MD_LINK_RE.finditer(line):
-            link_label = m_link.group(1).strip()
-            rel_posix = _clean_index_link(m_link.group(2))
-            if rel_posix is None:
+        for _e_lay, slug, role, norm_rel, link_label in entry_links:
+            id_key = slug.casefold()
+            if id_key in conflicted_ids:
                 continue
-            matched = _match_project_entry(rel_posix)
-            if matched is None:
-                continue
-            link_layout, slug, kind, current_rel = matched
-            if link_layout != layout:
-                diagnostics.append(
+            kind = "split" if role == "split_entry" else "single"
+            if kind == "split":
+                current_rel = status_by_slug.get(id_key, f"{norm_rel.rsplit('/', 1)[0]}/CURRENT.md")
+            else:
+                current_rel = norm_rel
+            cand: dict[str, object] = {
+                "id": slug,
+                "name": display_name or link_label or slug,
+                "kind": kind,
+                "status": row_status,
+                "entry": norm_rel,
+                "current": current_rel,
+                "exceptions": exceptions,
+                "layout": layout,
+            }
+            existing = records_by_id.get(id_key)
+            if existing is None:
+                records_by_id[id_key] = cand
+            elif _registration_signature(existing) != _registration_signature(cand):
+                _mark_conflict(
+                    slug,
                     {
-                        "code": "INDEX_LAYOUT_MISMATCH",
-                        "entry": rel_posix,
-                        "expected_layout": layout,
-                        "found_layout": link_layout,
-                    }
+                        "code": "INDEX_REGISTRATION_CONFLICT",
+                        "id": slug,
+                        "entries": sorted({str(existing["entry"]), str(cand["entry"])}),
+                        "statuses": sorted({str(existing["status"]), str(cand["status"])}),
+                    },
                 )
-                continue
-            if rel_posix in seen_entries:
-                continue
-            seen_entries.add(rel_posix)
-            projects.append(
-                {
-                    "id": slug,
-                    "name": display_name or link_label or slug,
-                    "kind": kind,
-                    "status": row_status,
-                    "entry": rel_posix,
-                    "current": current_rel,
-                    "exceptions": exceptions,
-                    "layout": layout,
-                }
-            )
 
-    return projects, diagnostics
+    return list(records_by_id.values()), diagnostics
 
 
 def _make_result(
@@ -270,6 +440,8 @@ def _make_result(
     reason: str,
     *,
     layout: str | None = None,
+    index_present: bool | None = None,
+    entry_ready: bool = False,
     projects: list[dict[str, object]] | None = None,
     diagnostics: list[dict[str, object]] | None = None,
     missing_roots: list[str] | None = None,
@@ -279,6 +451,8 @@ def _make_result(
         "status": status,
         "reason": reason,
         "layout": layout,
+        "index_present": index_present,
+        "entry_ready": entry_ready,
         "roots": layout_roots(layout) if layout in (LAYOUT_LEGACY, LAYOUT_CLASSIC, LAYOUT_V2) else {},
         "subdirs": layout_subdirs(layout) if layout in (LAYOUT_LEGACY, LAYOUT_CLASSIC, LAYOUT_V2) else {},
         "user_file": layout_user_file(layout) if layout in (LAYOUT_LEGACY, LAYOUT_CLASSIC, LAYOUT_V2) else None,
@@ -400,22 +574,53 @@ def detect_layout(
     except OSError:
         return _make_result(UNKNOWN, "UNREADABLE_INDEX", layout=detected, diagnostics=diagnostics)
 
-    if st_idx is not None:
-        if not stat.S_ISREG(st_idx.st_mode) or st_idx.st_size > _MAX_INDEX_BYTES:
-            return _make_result(FAIL, "INVALID_INDEX", layout=detected, diagnostics=diagnostics)
-        try:
-            idx_text = index_path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError):
-            return _make_result(UNKNOWN, "UNREADABLE_INDEX", layout=detected, diagnostics=diagnostics)
-        projects, idx_diags = parse_index_projects(idx_text, detected)
-        diagnostics.extend(idx_diags)
-        if any(d.get("code") == "INDEX_LAYOUT_MISMATCH" for d in idx_diags):
-            return _make_result(
-                FAIL,
-                "INDEX_LAYOUT_MISMATCH",
-                layout=detected,
-                projects=projects,
-                diagnostics=diagnostics,
-            )
+    if st_idx is None:
+        diagnostics.append({"code": "INDEX_MISSING", "detail": "layout_recognized_only_index_absent"})
+        return _make_result(
+            PASS,
+            "OK_LAYOUT_ONLY_INDEX_MISSING",
+            layout=detected,
+            index_present=False,
+            entry_ready=False,
+            projects=[],
+            diagnostics=diagnostics,
+        )
 
-    return _make_result(PASS, "OK", layout=detected, projects=projects, diagnostics=diagnostics)
+    if not stat.S_ISREG(st_idx.st_mode) or st_idx.st_size > _MAX_INDEX_BYTES:
+        return _make_result(FAIL, "INVALID_INDEX", layout=detected, index_present=True, diagnostics=diagnostics)
+    try:
+        idx_text = index_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return _make_result(UNKNOWN, "UNREADABLE_INDEX", layout=detected, index_present=True, diagnostics=diagnostics)
+    projects, idx_diags = parse_index_projects(idx_text, detected)
+    diagnostics.extend(idx_diags)
+    if any(d.get("code") == "INDEX_LAYOUT_MISMATCH" for d in idx_diags):
+        return _make_result(
+            FAIL,
+            "INDEX_LAYOUT_MISMATCH",
+            layout=detected,
+            index_present=True,
+            entry_ready=False,
+            projects=projects,
+            diagnostics=diagnostics,
+        )
+    if any(d.get("code") == "INDEX_REGISTRATION_CONFLICT" for d in idx_diags):
+        return _make_result(
+            FAIL,
+            "INDEX_REGISTRATION_CONFLICT",
+            layout=detected,
+            index_present=True,
+            entry_ready=False,
+            projects=projects,
+            diagnostics=diagnostics,
+        )
+
+    return _make_result(
+        PASS,
+        "OK",
+        layout=detected,
+        index_present=True,
+        entry_ready=True,
+        projects=projects,
+        diagnostics=diagnostics,
+    )
