@@ -1414,6 +1414,17 @@ def _load_verified_journal(journal_path: Path, expected_plan_sha: str, root: Pat
     return journal, None
 
 
+def _probe_persisted_journal_phase(journal_path: Path, expected_plan_sha: str, root: Path) -> str:
+    """Re-read and verify the on-disk journal phase after a save error; return UNKNOWN if unverifiable."""
+    loaded, err = _load_verified_journal(journal_path, expected_plan_sha, root)
+    if err is not None or loaded is None:
+        return UNKNOWN
+    phase = loaded.get("phase")
+    if isinstance(phase, str) and phase:
+        return phase
+    return UNKNOWN
+
+
 def run_refactor_tree(
     root_str: str,
     work_dir_str: str,
@@ -1607,10 +1618,16 @@ def run_refactor_tree(
                     journal["retired_legacy_dirs"] = retired_done
                     journal["updated_at"] = _utc_now_iso()
                     rm_j_ok, rm_j_err = _save_journal(journal_path, journal)
+                    actual_phase = (
+                        str(journal.get("phase", ""))
+                        if rm_j_ok
+                        else _probe_persisted_journal_phase(journal_path, expected_plan_sha256, root)
+                    )
                     extra_rm: dict[str, object] = {
                         "retired_count": len(retired_done),
                         "migration_complete": False,
-                        "phase": str(journal.get("phase", "")),
+                        "phase": actual_phase,
+                        "persisted_phase": actual_phase,
                         "journal_saved": rm_j_ok,
                     }
                     if not rm_j_ok:
@@ -2100,7 +2117,7 @@ def run_refactor_tree(
 
     for act in reversed(list(journal.get("moves", []))):  # type: ignore[arg-type]
         st_name = str(act.get("status", "PENDING"))
-        if st_name not in ("INTENT_MOVE", "MOVED_VERIFIED"):
+        if st_name not in ("INTENT_MOVE", "MOVED_VERIFIED", "ROLLBACK_MOVE_INTENT"):
             continue
         old_rel = str(act["old_rel"])
         new_rel = str(act["new_rel"])
@@ -2133,7 +2150,7 @@ def run_refactor_tree(
 
         old_exists = old_fp.exists() or is_reparse_or_link(old_fp)
         new_exists = new_fp.exists() or is_reparse_or_link(new_fp)
-        allow_old_reoccupy = (st_name == "INTENT_MOVE") or (orig_journal_phase == "ROLLBACK_IN_PROGRESS")
+        allow_old_reoccupy = st_name in ("INTENT_MOVE", "ROLLBACK_MOVE_INTENT")
         if not old_exists and not new_exists:
             preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "BOTH_PATHS_MISSING"})
             continue
@@ -2163,13 +2180,16 @@ def run_refactor_tree(
             preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "NEW_PATH_THIRD_PARTY_MODIFIED"})
 
     if preflight_conflicts:
-        persisted_phase = orig_journal_phase
         attempted_phase = "ROLLBACK_BLOCKED_CONFLICTS"
         journal["phase"] = attempted_phase
         journal["lock_precheck"] = lock_payload
         journal["updated_at"] = _utc_now_iso()
         blk_ok, blk_err = _save_journal(journal_path, journal)
-        actual_persisted = attempted_phase if blk_ok else persisted_phase
+        actual_persisted = (
+            attempted_phase
+            if blk_ok
+            else _probe_persisted_journal_phase(journal_path, expected_plan_sha256, root)
+        )
         extra_blk: dict[str, object] = {
             "mode": "rollback",
             "batch_id": batch_id,
@@ -2252,7 +2272,7 @@ def run_refactor_tree(
     reverted_moves = 0
     for act in reversed(list(journal.get("moves", []))):  # type: ignore[arg-type]
         st_name = str(act.get("status", "PENDING"))
-        if st_name not in ("INTENT_MOVE", "MOVED_VERIFIED"):
+        if st_name not in ("INTENT_MOVE", "MOVED_VERIFIED", "ROLLBACK_MOVE_INTENT"):
             continue
         old_rel = str(act["old_rel"])
         new_rel = str(act["new_rel"])
@@ -2264,9 +2284,22 @@ def run_refactor_tree(
 
         old_exists = old_fp.exists() or is_reparse_or_link(old_fp)
         new_exists = new_fp.exists() or is_reparse_or_link(new_fp)
-        allow_old_reoccupy = (st_name == "INTENT_MOVE") or (orig_journal_phase == "ROLLBACK_IN_PROGRESS")
+        allow_old_reoccupy = st_name in ("INTENT_MOVE", "ROLLBACK_MOVE_INTENT")
         if old_exists and not allow_old_reoccupy:
             return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", detail="OLD_PATH_REOCCUPIED_CONFLICT", old_rel=old_rel, lock_precheck=lock_payload)
+        if st_name == "MOVED_VERIFIED":
+            act["status"] = "ROLLBACK_MOVE_INTENT"
+            journal["updated_at"] = _utc_now_iso()
+            mi_ok, mi_err = _save_journal(journal_path, journal)
+            if not mi_ok:
+                return _fail(
+                    "ROLLBACK_JOURNAL_UNVERIFIED",
+                    detail=mi_err,
+                    old_rel=old_rel,
+                    reverted_moves=reverted_moves,
+                    reverted_rewrites=reverted_rewrites,
+                    lock_precheck=lock_payload,
+                )
         if old_exists and new_exists:
             o_raw, o_rerr = _read_regular_single_bytes(old_fp)
             n_raw, n_rerr = _read_regular_single_bytes(new_fp)

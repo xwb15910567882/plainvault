@@ -1220,6 +1220,184 @@ class RefactorTreeTests(unittest.TestCase):
         self.assertEqual(vf2_miss["reason"], "REQUIRED_LINK_DIR_MISSING")
         self.assertFalse(vf2_miss["migration_complete"])
 
+    def test_review3_32_rollback_interrupted_at_start_still_freezes_same_bytes_reoccupy(self) -> None:
+        dr, plan_p = self._run_batch1(self.vault, self.wdir, self.bdir)
+        sha = str(dr["plan_sha256"])
+        journal_p = self.wdir / f"journal-{dr['batch_id']}.json"
+        batch_bdir = self.bdir / str(dr["batch_id"])
+        bak_bytes = (batch_bdir / "projects" / "community" / "README.md").read_bytes()
+        snap_before_crash = _snapshot_tree(self.vault)
+
+        # Interrupt immediately after ROLLBACK_IN_PROGRESS is truly persisted (no move intent yet).
+        real_save = rf_mod._save_journal
+
+        def _crash_after_rb_start(jp: Path, jdata: dict[str, object]):
+            res = real_save(jp, jdata)
+            if jdata.get("phase") == "ROLLBACK_IN_PROGRESS":
+                raise RuntimeError("simulated crash right after ROLLBACK_IN_PROGRESS")
+            return res
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            with mock.patch.object(rf_mod, "_save_journal", side_effect=_crash_after_rb_start):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash right after ROLLBACK_IN_PROGRESS"):
+                    run_refactor_tree(
+                        str(self.vault), str(self.wdir), str(self.bdir),
+                        mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                        confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                    )
+
+        self.assertEqual(_snapshot_tree(self.vault), snap_before_crash)
+        j_mid = json.loads(journal_p.read_text(encoding="utf-8"))
+        self.assertEqual(j_mid["phase"], "ROLLBACK_IN_PROGRESS")
+        rm_entry = next(m for m in j_mid["moves"] if m["old_rel"] == "projects/community/README.md")
+        self.assertEqual(rm_entry["status"], "MOVED_VERIFIED")
+
+        # Reoccupy vacated old path with identical backup bytes -> MUST STILL freeze entire batch.
+        old_readme = self.vault / "projects" / "community" / "README.md"
+        new_readme = self.vault / "02-Projects-项目" / "community" / "README.md"
+        old_readme.write_bytes(bak_bytes)
+        snap_after_reoccupy = _snapshot_tree(self.vault)
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rb, c_rb = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_rb, 1)
+        self.assertEqual(rb["reason"], "ROLLBACK_CONFLICTS_FROZEN")
+        self.assertEqual(rb["reverted_moves"], 0)
+        self.assertEqual(rb["reverted_rewrites"], 0)
+        self.assertTrue(any(c.get("reason") == "OLD_PATH_REOCCUPIED_CONFLICT" for c in rb["frozen_conflicts"]))
+        self.assertTrue(new_readme.is_file())
+        self.assertEqual(_snapshot_tree(self.vault), snap_after_reoccupy)
+        self.assertEqual((batch_bdir / "projects" / "community" / "README.md").read_bytes(), bak_bytes)
+
+        # Control: genuine per-action ROLLBACK_MOVE_INTENT with same bytes on both sides MUST recover.
+        v2, w2, b2 = self.work / "v32r3", self.work / "w32r3", self.work / "b32r3"
+        shutil.copytree(REPO_ROOT / "vault", v2)
+        w2.mkdir()
+        b2.mkdir()
+        orig_v2 = _snapshot_tree(v2)
+        dr2, p2 = self._run_batch1(v2, w2, b2)
+        sha2 = str(dr2["plan_sha256"])
+        j2_path = w2 / f"journal-{dr2['batch_id']}.json"
+        b2_dir = b2 / str(dr2["batch_id"])
+        bak2 = (b2_dir / "projects" / "community" / "README.md").read_bytes()
+
+        def _crash_after_move_intent(jp: Path, jdata: dict[str, object]):
+            res = real_save(jp, jdata)
+            target_m = next((m for m in jdata.get("moves", []) if m.get("old_rel") == "projects/community/README.md"), None)
+            if target_m and target_m.get("status") == "ROLLBACK_MOVE_INTENT":
+                raise RuntimeError("simulated crash after ROLLBACK_MOVE_INTENT")
+            return res
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            with mock.patch.object(rf_mod, "_save_journal", side_effect=_crash_after_move_intent):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash after ROLLBACK_MOVE_INTENT"):
+                    run_refactor_tree(
+                        str(v2), str(w2), str(b2),
+                        mode="rollback", plan_path_str=str(p2), expected_plan_sha256=sha2,
+                        confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                    )
+        # Simulate crash between writing old_fp and deleting new_fp.
+        (v2 / "projects" / "community" / "README.md").write_bytes(bak2)
+        self.assertEqual(
+            next(m for m in json.loads(j2_path.read_text(encoding="utf-8"))["moves"] if m["old_rel"] == "projects/community/README.md")["status"],
+            "ROLLBACK_MOVE_INTENT",
+        )
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rb2, c_rb2 = run_refactor_tree(
+                str(v2), str(w2), str(b2),
+                mode="rollback", plan_path_str=str(p2), expected_plan_sha256=sha2,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_rb2, 0, rb2)
+        self.assertEqual(rb2["reason"], "ROLLED_BACK")
+        self.assertEqual(_snapshot_tree(v2), orig_v2)
+
+    def test_review3_34_post_replace_readback_failure_probes_disk_or_unknown(self) -> None:
+        dr, plan_p = self._run_batch1(self.vault, self.wdir, self.bdir)
+        sha = str(dr["plan_sha256"])
+        journal_p = self.wdir / f"journal-{dr['batch_id']}.json"
+
+        # Case A: os.replace succeeds, only the FIRST readback fails -> probe reads real new phase.
+        (self.vault / "projects" / "community" / "README.md").write_text("CONFLICT_BYTES\n", encoding="utf-8")
+        before_snap = _snapshot_tree(self.vault)
+        real_read = rf_mod._read_regular_single_bytes
+        real_replace = os.replace
+        state = {"replaced": False, "failed_once": False}
+
+        def _track_replace(src, dst):
+            res = real_replace(src, dst)
+            if Path(dst) == journal_p:
+                state["replaced"] = True
+            return res
+
+        def _fail_first_journal_read(path: Path, **kw):
+            if Path(path) == journal_p and state["replaced"] and not state["failed_once"]:
+                state["failed_once"] = True
+                return None, "READ_IO_ERR"
+            return real_read(path, **kw)
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            with mock.patch("os.replace", side_effect=_track_replace):
+                with mock.patch.object(rf_mod, "_read_regular_single_bytes", side_effect=_fail_first_journal_read):
+                    rb_a, c_rba = run_refactor_tree(
+                        str(self.vault), str(self.wdir), str(self.bdir),
+                        mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=sha,
+                        confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                    )
+        self.assertEqual(c_rba, 1)
+        self.assertEqual(rb_a["reason"], "ROLLBACK_CONFLICTS_FROZEN")
+        self.assertFalse(rb_a["journal_saved"])
+        self.assertEqual(rb_a["journal_error"], "JOURNAL_READBACK_MISMATCH")
+        self.assertEqual(rb_a["attempted_phase"], "ROLLBACK_BLOCKED_CONFLICTS")
+        self.assertEqual(rb_a["persisted_phase"], "ROLLBACK_BLOCKED_CONFLICTS")
+        self.assertEqual(rb_a["phase"], "ROLLBACK_BLOCKED_CONFLICTS")
+        self.assertEqual(_snapshot_tree(self.vault), before_snap)
+        self.assertEqual(json.loads(journal_p.read_text(encoding="utf-8"))["phase"], "ROLLBACK_BLOCKED_CONFLICTS")
+
+        # Case B: persistent read failure after replace -> persisted_phase MUST be UNKNOWN.
+        v2, w2, b2 = self.work / "v34r3", self.work / "w34r3", self.work / "b34r3"
+        shutil.copytree(REPO_ROOT / "vault", v2)
+        w2.mkdir()
+        b2.mkdir()
+        dr2, p2 = self._run_batch1(v2, w2, b2)
+        sha2 = str(dr2["plan_sha256"])
+        j2_path = w2 / f"journal-{dr2['batch_id']}.json"
+        (v2 / "projects" / "community" / "README.md").write_text("CONFLICT_BYTES_2\n", encoding="utf-8")
+        snap2 = _snapshot_tree(v2)
+        state2 = {"replaced": False}
+
+        def _track_replace2(src, dst):
+            res = real_replace(src, dst)
+            if Path(dst) == j2_path:
+                state2["replaced"] = True
+            return res
+
+        def _fail_all_reads_after_replace(path: Path, **kw):
+            if Path(path) == j2_path and state2["replaced"]:
+                return None, "READ_IO_ERR"
+            return real_read(path, **kw)
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            with mock.patch("os.replace", side_effect=_track_replace2):
+                with mock.patch.object(rf_mod, "_read_regular_single_bytes", side_effect=_fail_all_reads_after_replace):
+                    rb_b, c_rbb = run_refactor_tree(
+                        str(v2), str(w2), str(b2),
+                        mode="rollback", plan_path_str=str(p2), expected_plan_sha256=sha2,
+                        confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                    )
+        self.assertEqual(c_rbb, 1)
+        self.assertEqual(rb_b["reason"], "ROLLBACK_CONFLICTS_FROZEN")
+        self.assertFalse(rb_b["journal_saved"])
+        self.assertEqual(rb_b["journal_error"], "JOURNAL_READBACK_MISMATCH")
+        self.assertEqual(rb_b["attempted_phase"], "ROLLBACK_BLOCKED_CONFLICTS")
+        self.assertEqual(rb_b["persisted_phase"], "UNKNOWN")
+        self.assertEqual(rb_b["phase"], "UNKNOWN")
+        self.assertEqual(_snapshot_tree(v2), snap2)
+
 
 if __name__ == "__main__":
     unittest.main()
