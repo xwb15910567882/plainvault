@@ -2,16 +2,22 @@
 
 Contract rules (Codex P0 Contract 4):
 - `trace_active_dependencies` performs BFS starting from ALL registered active project
-  entries (depth 0), max 4 hops, max 1024 unique files. Handles cycles, URL-encoded links,
-  anchors, aliases, and extensionless wikilinks. Ambiguous bare wikilinks or budget/boundary
-  exhaustion fail closed (`safe_to_judge = False`).
-- `archive-old` defaults to read-only preview (`can_move = False`). Single-item `--apply`
-  requires zero blockers, matching `--expected-sha256`, isolated `--backup-dir`, exclusive
-  backup, exclusive non-overwriting destination creation, and a reversible move receipt.
-  Protected entries and final/highest version evidence cannot be moved.
-- `archive-plan` is strictly read-only on the vault, writes exclusively outside the vault,
-  keeps `can_move = False` everywhere, and returns `UNKNOWN` whenever date basis, physical
-  media id, or copy verification is incomplete. Batch cold-archive apply is NOT implemented.
+  entries (depth 0), max 4 hops, max 1024 unique files, deduplicated by real file
+  identity `(st_dev, st_ino)`. Recognizes both links and local embeds (`![...](...)`,
+  `![[...]]`), URL-encoded paths, anchors, aliases, and extensionless wikilinks.
+  Missing targets, unresolved/ambiguous wikilinks, restricted-zone edges, frozen
+  project references, unreadable files, or hop/file budget exhaustion fail closed
+  (`safe_to_judge = False`).
+- `archive-old` defaults to read-only preview (`can_move = False`). Frozen projects
+  are rejected from index metadata BEFORE reading any target body. Version protection
+  counts only valid regular single-link non-empty sibling files (never directories)
+  and protects both sole/highest versions (`FINAL_EVIDENCE_PROTECTED`) and the sole
+  direct rollback fallback (`ROLLBACK_WINDOW_OPEN_PROTECTED`).
+- Single-item `--apply` persists and reads back an exclusive PREPARED receipt BEFORE
+  removing the source file, then writes an exclusive COMPLETED receipt after unlink.
+- `archive-plan` is strictly read-only on the vault, requires explicit structured
+  metadata (never arbitrary prose or future dates), tracks 30/60/90-day old-version
+  stages and 30-day direct-successor temp cards, and keeps `can_move = False` everywhere.
 """
 
 from __future__ import annotations
@@ -19,10 +25,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import uuid
 from collections import deque
 from datetime import date
 from pathlib import Path
+from typing import Callable
 from urllib.parse import unquote
 
 from . import (
@@ -42,7 +50,15 @@ from . import (
     validate_vault_relative_path,
 )
 from .layout import LAYOUT_V2, detect_layout
-from .safe_io import read_restricted_bytes, resolve_vault_target, safe_walk_files, sha256_bytes, write_new_exclusive
+from .safe_io import (
+    _file_identity,
+    _stat_regular_single,
+    read_restricted_bytes,
+    resolve_vault_target,
+    safe_walk_files,
+    sha256_bytes,
+    write_new_exclusive,
+)
 
 MAX_BFS_HOPS = 4
 MAX_BFS_FILES = 1024
@@ -53,12 +69,28 @@ _DEST_ZONES = frozenset({"projects", "inbox", "restricted_history"})
 _PLAN_ZONES = frozenset({"restricted_history", "projects", "inbox"})
 
 _FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
-_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]\r\n]*\]\((?:<([^<>\r\n]+)>|([^)\r\n]+))\)")
-_WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]\r\n]+)\]\]")
+# Include local embeds (`![...](...)` and `![[...]]`) as active dependencies.
+_MD_LINK_RE = re.compile(r"\[[^\]\r\n]*\]\((?:<([^<>\r\n]+)>|([^)\r\n]+))\)")
+_WIKILINK_RE = re.compile(r"\[\[([^\]\r\n]+)\]\]")
 _EXTERNAL_SCHEME_RE = re.compile(r"^(?:https?|mailto):", re.IGNORECASE)
 _VERS_RE = re.compile(r"(?<![A-Za-z0-9])V\d+(?:\.\d+){1,5}(?!\d|\.\d)", re.IGNORECASE)
-_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_META_DATE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:superseded_date|archived_date|接替日期|归档日期)\s*[:：]\s*(\d{4}-\d{2}-\d{2})\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_META_SUCC_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:superseded_by|direct_successor|接替版本|直接接替)\s*[:：]\s*(\S.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_META_BATCH_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:subsequent_batch|batch_id|后续批次)\s*[:：]\s*(\S.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Optional test hook for deterministic receipt conflict injection.
+_move_id_hook: Callable[[], str] | None = None
 
 
 def _fail(reason: str, **extra: object) -> tuple[dict[str, object], int]:
@@ -103,7 +135,7 @@ def _strip_inline_code(text: str) -> str:
 
 
 def _extract_raw_refs(text: str) -> tuple[list[str], list[str]]:
-    """Extract (markdown_targets, wikilink_targets) ignoring fenced and inline code."""
+    """Extract (markdown_targets, wikilink_targets) including local embeds, ignoring code."""
     md_refs: list[str] = []
     wiki_refs: list[str] = []
     active_fence: tuple[str, int] | None = None
@@ -131,6 +163,32 @@ def _extract_raw_refs(text: str) -> tuple[list[str], list[str]]:
             if cleaned:
                 wiki_refs.append(cleaned)
     return md_refs, wiki_refs
+
+
+def _build_frozen_scope(layout_res: dict[str, object]) -> tuple[set[str], set[str]]:
+    """Return `(frozen_files_normcase, frozen_dirs_normcase)` from index metadata."""
+    frozen_files: set[str] = set()
+    frozen_dirs: set[str] = set()
+    for proj in layout_res.get("projects", []):  # type: ignore[union-attr]
+        if proj.get("status") != "frozen":
+            continue
+        entry = str(proj["entry"])
+        if proj.get("kind") == "single":
+            frozen_files.add(os.path.normcase(entry))
+        else:
+            frozen_dirs.add(os.path.normcase(entry.rsplit("/", 1)[0]))
+    return frozen_files, frozen_dirs
+
+
+def _is_in_frozen_scope(rel_posix: str, frozen_files: set[str], frozen_dirs: set[str]) -> bool:
+    nc = os.path.normcase(rel_posix.replace("/", os.sep))
+    if os.path.normcase(rel_posix) in frozen_files:
+        return True
+    for fdir in frozen_dirs:
+        fdir_nc = os.path.normcase(fdir.replace("/", os.sep))
+        if nc == fdir_nc or nc.startswith(fdir_nc + os.sep):
+            return True
+    return False
 
 
 def _resolve_md_ref(
@@ -162,7 +220,7 @@ def _resolve_wiki_ref(
     all_files_by_stem: dict[str, list[str]],
     all_files_by_name: dict[str, list[str]],
 ) -> tuple[str | None, str | None]:
-    """Resolve `[[target#anchor|alias]]` against indexed active-project files."""
+    """Resolve `[[target#anchor|alias]]` across project & allowed vault paths; fail closed on unknown."""
     target = raw_wiki.split("|", 1)[0].split("#", 1)[0].strip()
     if not target:
         return None, None
@@ -180,6 +238,14 @@ def _resolve_wiki_ref(
             hit = all_files_by_rel.get(cand.casefold())
             if hit is not None:
                 return hit, None
+            zone = classify_vault_zone(cand)
+            if zone not in DEFAULT_GENERAL_READ_ZONES:
+                return None, f"RESTRICTED_ZONE_{zone.upper()}"
+            cand_path = root_resolved / cand
+            if is_reparse_or_link(cand_path):
+                return None, "UNSAFE_LINK_DETECTED"
+            if cand_path.exists():
+                return cand, None
         base_dir = (root_resolved / source_rel).parent
         joined = Path(os.path.normpath(str(base_dir.joinpath(*decoded.split("/")))))
         if not is_within_root(root_resolved, joined):
@@ -189,12 +255,20 @@ def _resolve_wiki_ref(
             hit = all_files_by_rel.get(cand.casefold())
             if hit is not None:
                 return hit, None
-        return None, None
+            zone = classify_vault_zone(cand)
+            if zone not in DEFAULT_GENERAL_READ_ZONES:
+                return None, f"RESTRICTED_ZONE_{zone.upper()}"
+            cand_path = root_resolved / cand
+            if is_reparse_or_link(cand_path):
+                return None, "UNSAFE_LINK_DETECTED"
+            if cand_path.exists():
+                return cand, None
+        return None, "UNRESOLVED_WIKILINK"
 
     key = decoded.casefold()
     matches = all_files_by_name.get(key) if key.endswith(".md") else all_files_by_stem.get(key)
     if not matches:
-        return None, None
+        return None, "UNRESOLVED_WIKILINK"
     if len(matches) > 1:
         return None, "AMBIGUOUS_WIKILINK"
     return matches[0], None
@@ -205,7 +279,7 @@ def _collect_active_seeds(root_resolved: Path, layout_res: dict[str, object]) ->
     seen: set[str] = set()
 
     def _add(rel: str) -> None:
-        key = rel.casefold()
+        key = os.path.normcase(rel)
         if key not in seen:
             seen.add(key)
             seeds.append(rel)
@@ -231,8 +305,9 @@ def trace_active_dependencies(
     max_hops: int = MAX_BFS_HOPS,
     max_files: int = MAX_BFS_FILES,
 ) -> dict[str, object]:
-    """BFS active dependency tracer from all registered active project entries."""
+    """BFS active dependency tracer deduplicated by real file identity `(st_dev, st_ino)`."""
     proj_root_rel = layout_res.get("roots", {}).get("projects")  # type: ignore[union-attr]
+    frozen_files, frozen_dirs = _build_frozen_scope(layout_res)
     all_files_by_rel: dict[str, str] = {}
     all_files_by_stem: dict[str, list[str]] = {}
     all_files_by_name: dict[str, list[str]] = {}
@@ -244,26 +319,47 @@ def trace_active_dependencies(
             unverified_edges.append({"reason": w_err or "UNREADABLE_DIR"})
         else:
             for _abs_p, rel in walked:
+                if _is_in_frozen_scope(rel, frozen_files, frozen_dirs):
+                    continue
                 all_files_by_rel[rel.casefold()] = rel
                 p = Path(rel)
                 all_files_by_name.setdefault(p.name.casefold(), []).append(rel)
                 all_files_by_stem.setdefault(p.stem.casefold(), []).append(rel)
 
     seeds = _collect_active_seeds(root_resolved, layout_res)
-    visited: dict[str, int] = {}
+    visited_ids: dict[tuple[int, int], str] = {}
     queue: deque[tuple[str, int]] = deque()
     ambiguous_wikilinks: list[dict[str, object]] = []
     boundary_exceeded = False
     budget_exceeded = False
 
+    def _register_node(rel_str: str, depth: int) -> bool:
+        nonlocal budget_exceeded
+        resolved_p, norm_p, res_err = resolve_vault_target(
+            root_resolved, rel_str, allowed_zones=DEFAULT_GENERAL_READ_ZONES, expect_dir=False, reject_hardlinks=True
+        )
+        if res_err is not None or resolved_p is None or norm_p is None:
+            unverified_edges.append({"reason": res_err or "UNREADABLE_FILE", "depth": depth})
+            return False
+        st, st_err = _stat_regular_single(resolved_p, reject_hardlinks=True)
+        if st_err is not None or st is None:
+            unverified_edges.append({"reason": st_err or "UNREADABLE_FILE", "depth": depth})
+            return False
+        fid = _file_identity(st)
+        if fid is None:
+            unverified_edges.append({"reason": "FILE_IDENTITY_UNAVAILABLE", "depth": depth})
+            return False
+        if fid in visited_ids:
+            return True
+        if len(visited_ids) >= max_files:
+            budget_exceeded = True
+            return False
+        visited_ids[fid] = norm_p
+        queue.append((norm_p, depth))
+        return True
+
     for s_rel in seeds:
-        s_key = s_rel.casefold()
-        if s_key not in visited:
-            if len(visited) >= max_files:
-                budget_exceeded = True
-                break
-            visited[s_key] = 0
-            queue.append((s_rel, 0))
+        _register_node(s_rel, 0)
 
     while queue:
         cur_rel, depth = queue.popleft()
@@ -315,23 +411,38 @@ def trace_active_dependencies(
             if tgt_zone not in DEFAULT_GENERAL_READ_ZONES:
                 unverified_edges.append({"reason": f"RESTRICTED_ZONE_{tgt_zone.upper()}", "depth": depth})
                 continue
-            tgt_key = tgt_rel.casefold()
-            if tgt_key in visited:
+            if _is_in_frozen_scope(tgt_rel, frozen_files, frozen_dirs):
+                unverified_edges.append({"reason": "FROZEN_PROJECT_REFERENCE", "depth": depth})
                 continue
-            if not (root_resolved / tgt_rel).exists():
+            tgt_resolved, norm_tgt, tgt_res_err = resolve_vault_target(
+                root_resolved, tgt_rel, allowed_zones=DEFAULT_GENERAL_READ_ZONES, expect_dir=False, reject_hardlinks=True
+            )
+            if tgt_res_err == "FILE_MISSING":
+                unverified_edges.append({"reason": "MISSING_REF_TARGET", "depth": depth})
+                continue
+            if tgt_res_err is not None or tgt_resolved is None or norm_tgt is None:
+                unverified_edges.append({"reason": tgt_res_err or "UNREADABLE_FILE", "depth": depth})
+                continue
+            tgt_st, tgt_st_err = _stat_regular_single(tgt_resolved, reject_hardlinks=True)
+            if tgt_st_err is not None or tgt_st is None:
+                unverified_edges.append({"reason": tgt_st_err or "UNREADABLE_FILE", "depth": depth})
+                continue
+            tgt_fid = _file_identity(tgt_st)
+            if tgt_fid is None:
+                unverified_edges.append({"reason": "FILE_IDENTITY_UNAVAILABLE", "depth": depth})
+                continue
+            if tgt_fid in visited_ids:
                 continue
             if depth >= max_hops:
                 boundary_exceeded = True
                 continue
-            if len(visited) >= max_files:
+            if len(visited_ids) >= max_files:
                 budget_exceeded = True
                 continue
-            visited[tgt_key] = depth + 1
-            queue.append((tgt_rel, depth + 1))
+            visited_ids[tgt_fid] = norm_tgt
+            queue.append((norm_tgt, depth + 1))
 
-    reachable = sorted(
-        all_files_by_rel.get(k, k) for k in visited.keys()
-    )
+    reachable = sorted(visited_ids.values())
     safe_to_judge = (
         not boundary_exceeded
         and not budget_exceeded
@@ -341,8 +452,10 @@ def trace_active_dependencies(
     return {
         "max_hops": max_hops,
         "max_files": max_files,
-        "visited_count": len(visited),
+        "visited_count": len(visited_ids),
         "reachable": reachable,
+        "reachable_ids": set(visited_ids.keys()),
+        "seeds": seeds,
         "boundary_exceeded": boundary_exceeded,
         "budget_exceeded": budget_exceeded,
         "ambiguous_wikilinks": ambiguous_wikilinks,
@@ -355,14 +468,14 @@ def _version_tuple(token: str) -> tuple[int, ...]:
     return tuple(int(part) for part in token[1:].split("."))
 
 
-def _is_final_version_evidence(target_path: Path) -> bool:
-    """Protect sole or highest-version file in its directory's version family."""
+def _check_version_protection(target_path: Path) -> str | None:
+    """Verify valid regular non-empty higher-version successors; protect sole/final and rollback window."""
     matches = list(_VERS_RE.finditer(target_path.name))
     if len(matches) != 1:
-        return False
+        return None
     my_ver = _version_tuple(matches[0].group(0))
     family = _VERS_RE.sub("{version}", target_path.name).casefold()
-    same_family_versions: list[tuple[int, ...]] = []
+    valid_higher: list[tuple[int, ...]] = []
     try:
         with os.scandir(target_path.parent) as it:
             for entry in it:
@@ -370,13 +483,28 @@ def _is_final_version_evidence(target_path: Path) -> bool:
                 if len(em) != 1:
                     continue
                 ef = _VERS_RE.sub("{version}", entry.name).casefold()
-                if ef == family:
-                    same_family_versions.append(_version_tuple(em[0].group(0)))
+                if ef != family:
+                    continue
+                cand_ver = _version_tuple(em[0].group(0))
+                if cand_ver <= my_ver:
+                    continue
+                ep = Path(entry.path)
+                if is_reparse_or_link(ep):
+                    continue
+                try:
+                    st = os.lstat(ep)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0:
+                    continue
+                valid_higher.append(cand_ver)
     except OSError:
-        return True
-    if len(same_family_versions) <= 1:
-        return True
-    return my_ver >= max(same_family_versions)
+        return "FINAL_EVIDENCE_PROTECTED"
+    if len(valid_higher) == 0:
+        return "FINAL_EVIDENCE_PROTECTED"
+    if len(valid_higher) == 1:
+        return "ROLLBACK_WINDOW_OPEN_PROTECTED"
+    return None
 
 
 def _is_isolated_external(root_resolved: Path, ext_path: Path) -> bool:
@@ -398,11 +526,15 @@ def run_archive_old(
     requested_layout: str = "auto",
     legacy_only: bool = False,
 ) -> tuple[dict[str, object], int]:
-    """Preview (default) or apply a single approved warm-archive move with full dependency guards."""
+    """Preview (default) or apply a single approved warm-archive move with two-phase receipts."""
     if is_unc_or_device_path(root_str):
         return _fail("UNC_PATH_REJECTED", can_move=False)
     if is_unsupported_windows_path_form(root_str):
         return _fail("UNSUPPORTED_PATH_FORM", can_move=False)
+
+    rel_obj, rel_err = validate_vault_relative_path(target_rel)
+    if rel_err is not None or rel_obj is None:
+        return _fail(rel_err or "PATH_ESCAPE", can_move=False)
 
     layout_res = detect_layout(root_str, requested=requested_layout, legacy_only=legacy_only)
     if layout_res["status"] != PASS:
@@ -410,6 +542,11 @@ def run_archive_old(
         return {"schema": 1, "status": status, "reason": str(layout_res["reason"]), "can_move": False}, exit_code_for(status)
     if not layout_res.get("entry_ready"):
         return _fail("INDEX_MISSING", can_move=False)
+
+    # Reject frozen project targets from index metadata BEFORE reading any target bytes.
+    frozen_files, frozen_dirs = _build_frozen_scope(layout_res)
+    if _is_in_frozen_scope(rel_obj.as_posix(), frozen_files, frozen_dirs):
+        return _fail("FROZEN_PROJECT_TARGET_BLOCKED", can_move=False)
 
     root, root_err = validate_safe_dir(root_str)
     if root_err is not None or root is None:
@@ -420,6 +557,13 @@ def run_archive_old(
     )
     if t_err is not None or target_path is None or norm_target is None:
         return _fail(t_err or "INVALID_TARGET", can_move=False)
+    if _is_in_frozen_scope(norm_target, frozen_files, frozen_dirs):
+        return _fail("FROZEN_PROJECT_TARGET_BLOCKED", can_move=False)
+
+    target_st, target_st_err = _stat_regular_single(target_path, reject_hardlinks=True)
+    if target_st_err is not None or target_st is None:
+        return _fail(target_st_err or "UNREADABLE_FILE", can_move=False)
+    target_fid = _file_identity(target_st)
 
     target_raw, _tr, tr_err = read_restricted_bytes(
         root, norm_target, allowed_zones=_WARM_ARCHIVE_ZONES, max_bytes=_MAX_SCAN_BYTES
@@ -429,15 +573,16 @@ def run_archive_old(
     target_sha = sha256_bytes(target_raw)
 
     blockers: list[str] = []
-    protected_entries = {s.casefold() for s in _collect_active_seeds(root, layout_res)}
-    if norm_target.casefold() in protected_entries:
+    protected_entries = {os.path.normcase(s) for s in _collect_active_seeds(root, layout_res)}
+    if os.path.normcase(norm_target) in protected_entries:
         blockers.append("PROTECTED_ENTRY_BLOCKED")
-    if _is_final_version_evidence(target_path):
-        blockers.append("FINAL_EVIDENCE_PROTECTED")
+    ver_blocker = _check_version_protection(target_path)
+    if ver_blocker is not None:
+        blockers.append(ver_blocker)
 
     deps = trace_active_dependencies(root, layout_res)
-    reachable_folded = {r.casefold() for r in deps["reachable"]}  # type: ignore[union-attr]
-    if norm_target.casefold() in reachable_folded:
+    reachable_ids: set[tuple[int, int]] = deps["reachable_ids"]  # type: ignore[assignment]
+    if target_fid is not None and target_fid in reachable_ids:
         blockers.append("ACTIVE_DEPENDENCY_BLOCKED")
     if deps["ambiguous_wikilinks"]:
         blockers.append("AMBIGUOUS_WIKILINK_BLOCKED")
@@ -501,9 +646,10 @@ def run_archive_old(
     if expected_sha256 is None or expected_sha256.strip().upper() != target_sha:
         return _fail("EXPECTED_SHA256_MISMATCH", can_move=False)
 
-    move_id = uuid.uuid4().hex[:16]
+    move_id = _move_id_hook() if _move_id_hook is not None else uuid.uuid4().hex[:16]
     backup_name = f"archive-backup-{move_id}.bak"
-    receipt_name = f"archive-receipt-{move_id}.json"
+    prepare_name = f"archive-prepare-{move_id}.json"
+    complete_name = f"archive-complete-{move_id}.json"
 
     bak_ok, bak_err = write_new_exclusive(backup_dir / backup_name, target_raw, temp_prefix="abak")
     if not bak_ok:
@@ -513,72 +659,150 @@ def run_archive_old(
     if not dst_ok:
         return _fail(dst_err or "DESTINATION_WRITE_FAILED", can_move=False, backup_name=backup_name)
 
-    latest_src, _lr, latest_err = read_restricted_bytes(
-        root, norm_target, allowed_zones=_WARM_ARCHIVE_ZONES, max_bytes=_MAX_SCAN_BYTES
-    )
-    if latest_err is not None or latest_src is None or sha256_bytes(latest_src) != target_sha:
-        return _fail("SOURCE_CHANGED_AFTER_COPY", can_move=False, backup_name=backup_name, dest_rel=norm_dest_rel)
-
-    try:
-        target_path.unlink()
-    except OSError:
-        return _fail("SOURCE_REMOVE_FAILED", can_move=False, backup_name=backup_name, dest_rel=norm_dest_rel)
-
-    receipt_obj = {
+    # Persist and read back PREPARED receipt BEFORE removing the source file.
+    prepare_obj = {
         "schema": 1,
         "action": "WARM_ARCHIVE_SINGLE_MOVE",
+        "phase": "PREPARED",
         "target_rel": norm_target,
         "dest_rel": norm_dest_rel,
         "sha256": target_sha,
         "backup_name": backup_name,
+        "source_removed": False,
     }
-    receipt_bytes = (json.dumps(receipt_obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    rec_ok, rec_err = write_new_exclusive(backup_dir / receipt_name, receipt_bytes, temp_prefix="arec")
-    if not rec_ok:
-        return _fail(rec_err or "RECEIPT_WRITE_FAILED", can_move=False, backup_name=backup_name, dest_rel=norm_dest_rel)
+    prepare_bytes = (json.dumps(prepare_obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    prep_ok, prep_err = write_new_exclusive(backup_dir / prepare_name, prepare_bytes, temp_prefix="aprp")
+    if not prep_ok:
+        return _fail(
+            "RECEIPT_PREPARE_FAILED",
+            can_move=False,
+            state="SOURCE_PRESERVED_COPY_CREATED",
+            detail=prep_err or "PREPARE_WRITE_FAILED",
+            target_rel=norm_target,
+            dest_rel=norm_dest_rel,
+            sha256=target_sha,
+            backup_name=backup_name,
+            source_preserved=True,
+            dest_created=True,
+        )
+
+    latest_src, _lr, latest_err = read_restricted_bytes(
+        root, norm_target, allowed_zones=_WARM_ARCHIVE_ZONES, max_bytes=_MAX_SCAN_BYTES
+    )
+    if latest_err is not None or latest_src is None or sha256_bytes(latest_src) != target_sha:
+        return _fail(
+            "SOURCE_CHANGED_AFTER_COPY",
+            can_move=False,
+            state="SOURCE_PRESERVED_COPY_CREATED",
+            target_rel=norm_target,
+            dest_rel=norm_dest_rel,
+            sha256=target_sha,
+            backup_name=backup_name,
+            prepare_receipt_name=prepare_name,
+        )
+
+    try:
+        target_path.unlink()
+    except OSError:
+        return _fail(
+            "SOURCE_REMOVE_FAILED",
+            can_move=False,
+            state="SOURCE_REMOVE_FAILED_RECOVERABLE",
+            target_rel=norm_target,
+            dest_rel=norm_dest_rel,
+            sha256=target_sha,
+            backup_name=backup_name,
+            prepare_receipt_name=prepare_name,
+        )
+
+    complete_obj = {
+        "schema": 1,
+        "action": "WARM_ARCHIVE_SINGLE_MOVE",
+        "phase": "COMPLETED",
+        "prepare_receipt_name": prepare_name,
+        "target_rel": norm_target,
+        "dest_rel": norm_dest_rel,
+        "sha256": target_sha,
+        "backup_name": backup_name,
+        "source_removed": True,
+    }
+    complete_bytes = (json.dumps(complete_obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    comp_ok, comp_err = write_new_exclusive(backup_dir / complete_name, complete_bytes, temp_prefix="arec")
+    if not comp_ok:
+        return _fail(
+            "COMPLETE_RECEIPT_FAILED",
+            can_move=False,
+            state="MOVED_COMPLETE_RECEIPT_FAILED_RECOVERABLE",
+            detail=comp_err or "COMPLETE_WRITE_FAILED",
+            target_rel=norm_target,
+            dest_rel=norm_dest_rel,
+            sha256=target_sha,
+            backup_name=backup_name,
+            prepare_receipt_name=prepare_name,
+        )
 
     return {
         "schema": 1,
         "status": PASS,
         "reason": "MOVED_WITH_RECEIPT",
+        "state": "MOVED_COMPLETED",
         "target_rel": norm_target,
         "dest_rel": norm_dest_rel,
         "sha256": target_sha,
         "backup_name": backup_name,
-        "receipt_name": receipt_name,
+        "prepare_receipt_name": prepare_name,
+        "receipt_name": complete_name,
     }, exit_code_for(PASS)
 
 
-def _infer_date_basis(rel_posix: str, raw: bytes) -> str | None:
-    m = _DATE_RE.search(rel_posix)
-    if m:
+def _extract_structured_cold_meta(rel_posix: str, raw: bytes) -> tuple[str | None, str | None, str | None]:
+    """Extract explicit structured `(date_basis, succession_kind, succession_value)` metadata only."""
+    if not rel_posix.casefold().endswith(".md"):
+        return None, None, None
+    try:
+        head = raw[:8192].decode("utf-8-sig", errors="ignore")
+    except Exception:
+        return None, None, None
+
+    date_basis: str | None = None
+    m_date = _META_DATE_RE.search(head)
+    if m_date:
         try:
-            date.fromisoformat(m.group(1))
-            return m.group(1)
+            date.fromisoformat(m_date.group(1))
+            date_basis = m_date.group(1)
         except ValueError:
-            pass
-    if rel_posix.casefold().endswith(".md"):
-        try:
-            head = raw[:4096].decode("utf-8-sig", errors="ignore")
-        except Exception:
-            return None
-        m2 = _DATE_RE.search(head)
-        if m2:
-            try:
-                date.fromisoformat(m2.group(1))
-                return m2.group(1)
-            except ValueError:
-                pass
-    return None
+            date_basis = None
+
+    m_succ = _META_SUCC_RE.search(head)
+    if m_succ:
+        return date_basis, "direct_successor", m_succ.group(1).strip()
+    m_batch = _META_BATCH_RE.search(head)
+    if m_batch:
+        return date_basis, "subsequent_batch", m_batch.group(1).strip()
+    return date_basis, None, None
 
 
-def _classify_cold_item(rel_posix: str) -> tuple[str, int]:
+def _classify_cold_item(rel_posix: str) -> str:
     low = rel_posix.casefold()
     if "temp-card" in low or "临时卡" in rel_posix:
-        return "temp_card", 30
+        return "temp_card"
     if _VERS_RE.search(Path(rel_posix).name):
-        return "versioned_old", 90
-    return "other", 90
+        return "versioned_old"
+    return "other"
+
+
+def _retention_stage_for(category: str, age_days: int) -> tuple[str, bool]:
+    if category == "temp_card":
+        if age_days < 30:
+            return "UNDER_30D", False
+        return "TEMP_CARD_30D_ELIGIBLE_FOR_REVIEW", True
+    if age_days < 30:
+        return "UNDER_30D", False
+    if age_days < 60:
+        return "STAGE_30D", True
+    if age_days < 90:
+        return "STAGE_60D", True
+    return "STAGE_90D_ELIGIBLE_FOR_REVIEW", True
 
 
 def run_archive_plan(
@@ -634,20 +858,46 @@ def run_archive_plan(
             today_dt = None
 
     items: list[dict[str, object]] = []
-    missing_dates = 0
+    evidence_issues_set: set[str] = set()
+
+    if not walked:
+        evidence_issues_set.add("PLAN_EMPTY")
+
     for _abs_p, rel in walked:
         raw, norm_rel, r_err = read_restricted_bytes(root, rel, allowed_zones=_PLAN_ZONES, max_bytes=_MAX_SCAN_BYTES)
         if r_err is not None or raw is None or norm_rel is None:
             items.append({"rel_path": rel, "status": UNKNOWN, "reason": r_err or "UNREADABLE_FILE", "can_move": False})
-            missing_dates += 1
+            evidence_issues_set.add("DATE_BASIS_MISSING")
             continue
-        date_basis = _infer_date_basis(norm_rel, raw)
+
+        category = _classify_cold_item(norm_rel)
+        date_basis, succ_kind, succ_val = _extract_structured_cold_meta(norm_rel, raw)
+        item_issues: list[str] = []
         age_days: int | None = None
+        retention_stage: str | None = None
+
         if date_basis is None:
-            missing_dates += 1
+            item_issues.append("DATE_BASIS_MISSING")
+            evidence_issues_set.add("DATE_BASIS_MISSING")
         elif today_dt is not None:
-            age_days = (today_dt - date.fromisoformat(date_basis)).days
-        category, retention_days = _classify_cold_item(norm_rel)
+            basis_dt = date.fromisoformat(date_basis)
+            if basis_dt > today_dt:
+                item_issues.append("FUTURE_DATE_BASIS")
+                evidence_issues_set.add("FUTURE_DATE_BASIS")
+            else:
+                age_days = (today_dt - basis_dt).days
+                retention_stage, met = _retention_stage_for(category, age_days)
+                if not met:
+                    item_issues.append("RETENTION_PERIOD_NOT_MET")
+                    evidence_issues_set.add("RETENTION_PERIOD_NOT_MET")
+
+        if category == "temp_card" and succ_kind != "direct_successor":
+            item_issues.append("SUCCESSION_OR_BATCH_MISSING")
+            evidence_issues_set.add("SUCCESSION_OR_BATCH_MISSING")
+        elif category != "temp_card" and succ_kind is None:
+            item_issues.append("SUCCESSION_OR_BATCH_MISSING")
+            evidence_issues_set.add("SUCCESSION_OR_BATCH_MISSING")
+
         items.append(
             {
                 "rel_path": norm_rel,
@@ -655,23 +905,26 @@ def run_archive_plan(
                 "sha256": sha256_bytes(raw),
                 "category": category,
                 "date_basis": date_basis,
+                "date_source": "structured_metadata" if date_basis else None,
+                "succession_kind": succ_kind,
+                "succession_present": bool(succ_val),
                 "age_days": age_days,
-                "retention_threshold_days": retention_days,
+                "retention_stage": retention_stage,
+                "retention_threshold_days": 30 if category == "temp_card" else 90,
+                "item_issues": item_issues,
                 "retention_reason": "MANUAL_REVIEW_REQUIRED",
                 "can_move": False,
             }
         )
 
-    evidence_issues: list[str] = []
     if today_dt is None:
-        evidence_issues.append("TODAY_DATE_MISSING")
+        evidence_issues_set.add("TODAY_DATE_MISSING")
     if not media_id or not media_id.strip():
-        evidence_issues.append("MEDIA_ID_MISSING")
+        evidence_issues_set.add("MEDIA_ID_MISSING")
     if not copy_verified:
-        evidence_issues.append("COPY_NOT_VERIFIED")
-    if missing_dates > 0:
-        evidence_issues.append("DATE_BASIS_INCOMPLETE")
+        evidence_issues_set.add("COPY_NOT_VERIFIED")
 
+    evidence_issues = sorted(evidence_issues_set)
     plan_status = UNKNOWN if evidence_issues else PASS
     plan_reason = "INSUFFICIENT_COLD_ARCHIVE_EVIDENCE" if evidence_issues else "PLAN_READY_FOR_MANUAL_APPROVAL"
     plan_obj: dict[str, object] = {

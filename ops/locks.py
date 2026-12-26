@@ -4,6 +4,8 @@ Safety boundary:
 - Counts ONLY exact basename matches for `Obsidian.exe`, `syncthing.exe`, and `codex.exe`.
 - Uses read-only Win32 Toolhelp snapshot via ctypes (no child commands, no PIDs,
   no command lines, no accounts, no file paths, never stops any process).
+- Checks `GetLastError() == ERROR_NO_MORE_FILES (18)` when enumeration ends; mid-loop
+  failures return `UNKNOWN` (never misreported as zero watched processes).
 - Non-Windows platforms or snapshot failures return `UNKNOWN` (never fake `PASS`).
 - Always returns `directory_lock_verified: false` and `manual_confirmation_required: true`.
   Zero counts do NOT prove the directory is unlocked.
@@ -17,6 +19,7 @@ from . import PASS, UNKNOWN, WARN, exit_code_for
 
 WATCHED_PROCESSES: tuple[str, ...] = ("Obsidian.exe", "syncthing.exe", "codex.exe")
 _TH32CS_SNAPPROCESS = 0x00000002
+_ERROR_NO_MORE_FILES = 18
 
 
 def _snapshot_process_counts_windows() -> dict[str, int]:
@@ -58,6 +61,7 @@ def _snapshot_process_counts_windows() -> dict[str, int]:
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ctypes.set_last_error(0)
         ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
         if not ok:
             raise OSError("SNAPSHOT_ENUM_FAILED")
@@ -65,7 +69,12 @@ def _snapshot_process_counts_windows() -> dict[str, int]:
             canonical = watched_map.get(entry.szExeFile.casefold())
             if canonical is not None:
                 counts[canonical] += 1
+            ctypes.set_last_error(0)
             ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+            if not ok:
+                last_err = ctypes.get_last_error()
+                if last_err != _ERROR_NO_MORE_FILES:
+                    raise OSError(f"SNAPSHOT_ENUM_INTERRUPTED:{last_err}")
     finally:
         kernel32.CloseHandle(snap)
     return counts

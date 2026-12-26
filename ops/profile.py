@@ -5,9 +5,11 @@ Protection rules:
   declares none and is rejected without guessing a personal directory).
 - Without `--section`, returns ONLY the approved L1 heading map (no body text).
 - With `--section TITLE`, requires exact match against BOTH the frozen allowlist
-  (`APPROVED_L1_SECTIONS`) AND the file's unique `## L1 标题地图` section.
+  (`APPROVED_L1_SECTIONS`) AND the file's unique `## L1 标题地图` section (ignoring
+  fenced code blocks; rejecting duplicate or unapproved/unknown map entries).
 - Rejects prefix/substring matching, duplicate headings, missing/duplicate L1 maps,
-  and nested subheadings or prose referencing L2/L3/sensitive/credential zones.
+  and nested subheadings or prose referencing L2/L3/sensitive/credential zones
+  (including CJK text immediately adjacent to L2/L3 such as `L2个人信息`).
 - Never echoes host paths, raw body outside an approved section, or L2 sentinels.
 """
 
@@ -33,7 +35,11 @@ _FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _LIST_ITEM_RE = re.compile(r"^[-*+]\s+(.+?)\s*$")
 _NESTED_ESCALATION_RE = re.compile(
-    r"(?:\bL[23]\b|敏感|凭据|secret|restricted|password|token|api[_\s-]?key)",
+    r"(?:(?<![A-Za-z0-9])L[23](?![0-9])|敏感|凭据|隐私|内部|secret|restricted|private|password|token|api[_\s-]?key)",
+    re.IGNORECASE,
+)
+_BODY_LEVEL_ESCALATION_RE = re.compile(
+    r"(?:L2\s*敏感分区|(?<![A-Za-z0-9])L[23](?![0-9]))",
     re.IGNORECASE,
 )
 
@@ -95,18 +101,44 @@ def _parse_level2_sections(text: str) -> list[tuple[str, list[str]]]:
     return sections
 
 
-def _extract_map_titles(body_lines: list[str]) -> list[str]:
+def _extract_map_titles(body_lines: list[str]) -> tuple[list[str], str | None]:
+    """Extract unique approved L1 map entries while skipping fenced code blocks."""
     titles: list[str] = []
+    seen: set[str] = set()
+    active_fence: tuple[str, int] | None = None
+
     for raw_line in body_lines:
-        m = _LIST_ITEM_RE.match(raw_line.strip())
+        stripped = raw_line.strip()
+        if active_fence is not None:
+            fence_char, fence_len = active_fence
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+                active_fence = None
+            continue
+        m_fence = _FENCE_OPEN_RE.match(stripped)
+        if m_fence:
+            marker, info = m_fence.group(1), m_fence.group(2)
+            if marker[0] != "`" or "`" not in info:
+                active_fence = (marker[0], len(marker))
+                continue
+
+        m = _LIST_ITEM_RE.match(stripped)
         if not m:
             continue
         item = m.group(1).strip()
         if len(item) >= 2 and item[0] == "`" and item[-1] == "`":
             item = item[1:-1].strip()
-        if item:
-            titles.append(item)
-    return titles
+        if not item:
+            continue
+        if item not in APPROVED_L1_SECTIONS:
+            return [], "USER_L1_MAP_UNAPPROVED_ENTRY"
+        if item in seen:
+            return [], "USER_L1_MAP_DUPLICATE"
+        seen.add(item)
+        titles.append(item)
+
+    if not titles:
+        return [], "USER_L1_MAP_EMPTY"
+    return titles, None
 
 
 def _has_nested_escalation(body_lines: list[str]) -> bool:
@@ -129,7 +161,7 @@ def _has_nested_escalation(body_lines: list[str]) -> bool:
             sub_title = _strip_atx_closing_hashes(m_head.group(2))
             if _NESTED_ESCALATION_RE.search(sub_title):
                 return True
-        if "L2 敏感分区" in raw_line or "L2敏感分区" in raw_line:
+        if _BODY_LEVEL_ESCALATION_RE.search(raw_line):
             return True
     return False
 
@@ -185,11 +217,11 @@ def run_read_user(
     if len(maps) != 1:
         return _fail("USER_L1_MAP_INVALID")
 
-    map_titles = _extract_map_titles(maps[0])
-    if not map_titles:
-        return _fail("USER_L1_MAP_EMPTY")
+    map_titles, map_err = _extract_map_titles(maps[0])
+    if map_err is not None:
+        return _fail(map_err)
 
-    allowed_in_file = sorted({t for t in map_titles if t in APPROVED_L1_SECTIONS})
+    allowed_in_file = sorted(map_titles)
     if section is None:
         return {
             "schema": 1,

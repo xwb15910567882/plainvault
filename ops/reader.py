@@ -2,16 +2,22 @@
 
 Contract rules (Codex P0 Contract 4):
 - Every call requires an explicit vault `--root` and single-segment registered active `--project`.
-- Unregistered, frozen, personal, restricted-history, and sibling-project files are denied.
-- Single-page projects authorize ONLY that exact registered file.
-- `outline` ignores fenced code blocks and reports level, 1-based line range, and UTF-8 bytes.
+- Project authorization uses platform path semantics (`os.path.normcase`, `is_within_root`,
+  `os.path.samefile`) on resolved targets — NEVER `casefold()` string-prefix matching
+  (preventing e.g. `strasse` from reading `straße`).
+- Accepts project-relative `--file` paths (primary contract form, e.g. `README.md`, `docs/guide.md`)
+  and vault-relative compatible paths verified against the exact resolved project scope.
+- `outline` enforces a strict 64 KiB UTF-8 JSON output budget, truncating at whole heading items.
 - `read-section` performs EXACT heading matching only (NO automatic prefix fallback).
 - `search` enforces max file size 5,000,000 B (oversized files skipped & counted),
-  max output 64 KiB, max 50 hits, max 240 chars per snippet, and explicit truncation flags.
+  max 50 hits, max 240 chars per snippet, and distinguishes `snippet_truncated` from
+  `hit_limit_reached` (early stop sets `coverage_complete=False`).
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
 
@@ -22,12 +28,13 @@ from . import (
     has_control_chars,
     is_unc_or_device_path,
     is_unsupported_windows_path_form,
+    is_within_root,
     validate_project_id,
     validate_safe_dir,
     validate_vault_relative_path,
 )
 from .layout import detect_layout
-from .safe_io import read_restricted_bytes, safe_walk_files
+from .safe_io import read_restricted_bytes, resolve_vault_target, safe_walk_files
 
 MAX_FILE_BYTES = 5_000_000
 MAX_OUTPUT_BYTES = 65_536
@@ -63,61 +70,104 @@ def _authorize_project(
     *,
     requested_layout: str = "auto",
     legacy_only: bool = False,
-) -> tuple[Path | None, dict[str, object] | None, dict[str, object] | None, int]:
+) -> tuple[Path | None, dict[str, object] | None, Path | None, dict[str, object] | None, dict[str, object] | None, int]:
     if is_unc_or_device_path(root_str):
         err_p, code = _fail("UNC_PATH_REJECTED")
-        return None, None, err_p, code
+        return None, None, None, None, err_p, code
     if is_unsupported_windows_path_form(root_str):
         err_p, code = _fail("UNSUPPORTED_PATH_FORM")
-        return None, None, err_p, code
+        return None, None, None, None, err_p, code
     id_err = validate_project_id(project_id)
     if id_err is not None:
         err_p, code = _fail(id_err)
-        return None, None, err_p, code
+        return None, None, None, None, err_p, code
 
     layout_res = detect_layout(root_str, requested=requested_layout, legacy_only=legacy_only)
     if layout_res["status"] != PASS:
         status = str(layout_res["status"])
-        return None, None, {"schema": 1, "status": status, "reason": str(layout_res["reason"])}, exit_code_for(status)
+        return None, None, None, None, {"schema": 1, "status": status, "reason": str(layout_res["reason"])}, exit_code_for(status)
     if not layout_res.get("entry_ready"):
         err_p, code = _fail("INDEX_MISSING")
-        return None, None, err_p, code
+        return None, None, None, None, err_p, code
 
     proj: dict[str, object] | None = None
-    target_key = project_id.casefold()
+    target_key = os.path.normcase(project_id)
     for item in layout_res.get("projects", []):  # type: ignore[union-attr]
-        if str(item.get("id", "")).casefold() == target_key:
+        if os.path.normcase(str(item.get("id", ""))) == target_key:
             proj = item
             break
     if proj is None:
         err_p, code = _fail("PROJECT_NOT_REGISTERED")
-        return None, None, err_p, code
+        return None, None, None, None, err_p, code
     if proj.get("status") == "frozen":
         err_p, code = _fail("PROJECT_FROZEN")
-        return None, None, err_p, code
+        return None, None, None, None, err_p, code
 
     root, root_err = validate_safe_dir(root_str)
     if root_err is not None or root is None:
         err_p, code = _fail(root_err or "INVALID_DIRECTORY")
-        return None, None, err_p, code
-    return root, proj, None, 0
+        return None, None, None, None, err_p, code
+
+    proj_entry_resolved, _entry_rel, entry_err = resolve_vault_target(
+        root, str(proj["entry"]), allowed_zones=_PROJECT_ZONE, expect_dir=False, reject_hardlinks=True
+    )
+    if entry_err is not None or proj_entry_resolved is None:
+        err_p, code = _fail(entry_err or "PROJECT_ENTRY_UNVERIFIED")
+        return None, None, None, None, err_p, code
+
+    return root, proj, proj_entry_resolved, layout_res, None, 0
 
 
-def _authorize_project_file(proj: dict[str, object], file_rel: str) -> tuple[str | None, str | None]:
+def _authorize_project_file(
+    root: Path,
+    proj: dict[str, object],
+    proj_entry_resolved: Path,
+    layout_res: dict[str, object],
+    file_rel: str,
+) -> tuple[str | None, str | None]:
     rel_path, rel_err = validate_vault_relative_path(file_rel)
     if rel_err is not None or rel_path is None:
         return None, rel_err or "PATH_ESCAPE"
-    norm = rel_path.as_posix()
-    entry = str(proj["entry"])
-    if proj["kind"] == "single":
-        if norm.casefold() != entry.casefold():
+
+    norm_input = rel_path.as_posix()
+    proj_root_rel = layout_res.get("roots", {}).get("projects")  # type: ignore[union-attr]
+    is_vault_rel = False
+    if isinstance(proj_root_rel, str) and proj_root_rel:
+        first_seg = rel_path.parts[0]
+        if os.path.normcase(first_seg) == os.path.normcase(proj_root_rel):
+            is_vault_rel = True
+
+    entry_rel = str(proj["entry"])
+    if is_vault_rel:
+        candidate_rel = norm_input
+    elif proj["kind"] == "single":
+        # Single-page project accepts its own basename (e.g. `reading-plan.md`).
+        if os.path.normcase(norm_input) != os.path.normcase(Path(entry_rel).name):
             return None, "OUTSIDE_PROJECT_SCOPE"
-        return entry, None
-    proj_dir = entry.rsplit("/", 1)[0]
-    proj_dir_prefix = proj_dir.casefold() + "/"
-    if not norm.casefold().startswith(proj_dir_prefix):
+        candidate_rel = entry_rel
+    else:
+        proj_dir_rel = entry_rel.rsplit("/", 1)[0]
+        candidate_rel = f"{proj_dir_rel}/{norm_input}"
+
+    resolved_target, norm_resolved, res_err = resolve_vault_target(
+        root, candidate_rel, allowed_zones=_PROJECT_ZONE, expect_dir=False, reject_hardlinks=True
+    )
+    if res_err is not None or resolved_target is None or norm_resolved is None:
+        return None, res_err or "OUTSIDE_PROJECT_SCOPE"
+
+    if proj["kind"] == "single":
+        try:
+            same = os.path.samefile(resolved_target, proj_entry_resolved)
+        except OSError:
+            return None, "UNREADABLE_FILE"
+        if not same:
+            return None, "OUTSIDE_PROJECT_SCOPE"
+        return norm_resolved, None
+
+    proj_dir_resolved = proj_entry_resolved.parent
+    if not is_within_root(proj_dir_resolved, resolved_target):
         return None, "OUTSIDE_PROJECT_SCOPE"
-    return norm, None
+    return norm_resolved, None
 
 
 def _parse_headings(text: str) -> list[dict[str, object]]:
@@ -166,22 +216,28 @@ def _parse_headings(text: str) -> list[dict[str, object]]:
     return out
 
 
+def _serialized_len(payload: dict[str, object]) -> int:
+    return len(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+
+
 def run_outline(
     root_str: str,
     project_id: str,
     file_rel: str,
     *,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
     requested_layout: str = "auto",
     legacy_only: bool = False,
 ) -> tuple[dict[str, object], int]:
     """Return heading outline for one authorized file inside an active registered project."""
-    root, proj, err_p, code = _authorize_project(
+    limit = min(max(128, int(max_output_bytes)), MAX_OUTPUT_BYTES)
+    root, proj, proj_entry_resolved, layout_res, err_p, code = _authorize_project(
         root_str, project_id, requested_layout=requested_layout, legacy_only=legacy_only
     )
-    if err_p is not None or root is None or proj is None:
+    if err_p is not None or root is None or proj is None or proj_entry_resolved is None or layout_res is None:
         return err_p or {"schema": 1, "status": FAIL, "reason": "UNKNOWN"}, code
 
-    scoped_rel, scope_err = _authorize_project_file(proj, file_rel)
+    scoped_rel, scope_err = _authorize_project_file(root, proj, proj_entry_resolved, layout_res, file_rel)
     if scope_err is not None or scoped_rel is None:
         return _fail(scope_err or "OUTSIDE_PROJECT_SCOPE")
 
@@ -195,14 +251,41 @@ def run_outline(
     except UnicodeDecodeError:
         return _fail("UNREADABLE_FILE")
 
-    return {
+    all_headings = _parse_headings(text)
+    total_headings = len(all_headings)
+    kept: list[dict[str, object]] = []
+    truncated = False
+
+    for h in all_headings:
+        kept.append(h)
+        candidate: dict[str, object] = {
+            "schema": 1,
+            "status": PASS,
+            "reason": "OK",
+            "project": str(proj["id"]),
+            "file_rel": norm_rel,
+            "headings": kept,
+            "total_headings": total_headings,
+            "returned_headings": len(kept),
+            "truncated": len(kept) < total_headings,
+        }
+        if _serialized_len(candidate) > limit:
+            kept.pop()
+            truncated = True
+            break
+
+    payload: dict[str, object] = {
         "schema": 1,
         "status": PASS,
         "reason": "OK",
         "project": str(proj["id"]),
         "file_rel": norm_rel,
-        "headings": _parse_headings(text),
-    }, exit_code_for(PASS)
+        "headings": kept,
+        "total_headings": total_headings,
+        "returned_headings": len(kept),
+        "truncated": truncated or (len(kept) < total_headings),
+    }
+    return payload, exit_code_for(PASS)
 
 
 def run_read_section(
@@ -220,13 +303,13 @@ def run_read_section(
         return _fail("INVALID_HEADING")
     limit = min(max(1, int(max_output_bytes)), MAX_OUTPUT_BYTES)
 
-    root, proj, err_p, code = _authorize_project(
+    root, proj, proj_entry_resolved, layout_res, err_p, code = _authorize_project(
         root_str, project_id, requested_layout=requested_layout, legacy_only=legacy_only
     )
-    if err_p is not None or root is None or proj is None:
+    if err_p is not None or root is None or proj is None or proj_entry_resolved is None or layout_res is None:
         return err_p or {"schema": 1, "status": FAIL, "reason": "UNKNOWN"}, code
 
-    scoped_rel, scope_err = _authorize_project_file(proj, file_rel)
+    scoped_rel, scope_err = _authorize_project_file(root, proj, proj_entry_resolved, layout_res, file_rel)
     if scope_err is not None or scoped_rel is None:
         return _fail(scope_err or "OUTSIDE_PROJECT_SCOPE")
 
@@ -283,15 +366,15 @@ def run_search(
     hit_limit = min(max(1, int(max_hits)), MAX_SEARCH_HITS)
     snip_limit = min(max(20, int(max_snippet_chars)), MAX_SNIPPET_CHARS)
 
-    root, proj, err_p, code = _authorize_project(
+    root, proj, proj_entry_resolved, _layout_res, err_p, code = _authorize_project(
         root_str, project_id, requested_layout=requested_layout, legacy_only=legacy_only
     )
-    if err_p is not None or root is None or proj is None:
+    if err_p is not None or root is None or proj is None or proj_entry_resolved is None:
         return err_p or {"schema": 1, "status": FAIL, "reason": "UNKNOWN"}, code
 
     entry = str(proj["entry"])
     if proj["kind"] == "single":
-        candidates: list[tuple[Path, str]] = [(root / entry, entry)]
+        candidates: list[tuple[Path, str]] = [(proj_entry_resolved, entry)]
     else:
         proj_dir = entry.rsplit("/", 1)[0]
         walked, w_err = safe_walk_files(root, proj_dir, allowed_zones=_PROJECT_ZONE)
@@ -304,7 +387,8 @@ def run_search(
     skipped_oversized = 0
     skipped_unreadable = 0
     scanned_files = 0
-    truncated = False
+    hit_limit_reached = False
+    snippet_truncated = False
 
     for _abs_path, rel_posix in candidates:
         if not rel_posix.casefold().endswith(".md"):
@@ -330,17 +414,17 @@ def run_search(
             if not all(term in folded for term in terms):
                 continue
             if len(hits) >= hit_limit:
-                truncated = True
+                hit_limit_reached = True
                 break
             snip = line.strip()
             if len(snip) > snip_limit:
                 snip = snip[:snip_limit]
-                truncated = True
+                snippet_truncated = True
             hits.append({"file_rel": norm_rel, "line": line_no, "snippet": snip})
-        if truncated and len(hits) >= hit_limit:
+        if hit_limit_reached:
             break
 
-    coverage_complete = (skipped_oversized == 0 and skipped_unreadable == 0)
+    coverage_complete = (skipped_oversized == 0 and skipped_unreadable == 0 and not hit_limit_reached)
     return {
         "schema": 1,
         "status": PASS,
@@ -353,5 +437,7 @@ def run_search(
         "skipped_oversized": skipped_oversized,
         "skipped_unreadable": skipped_unreadable,
         "coverage_complete": coverage_complete,
-        "truncated": truncated,
+        "hit_limit_reached": hit_limit_reached,
+        "snippet_truncated": snippet_truncated,
+        "truncated": hit_limit_reached or snippet_truncated,
     }, exit_code_for(PASS)
