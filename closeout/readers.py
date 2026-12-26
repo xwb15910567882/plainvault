@@ -132,7 +132,7 @@ def _codex(_: str, text: str) -> list[tuple[str, str]]:
     return out
 
 
-def _agy(_: str, text: str) -> list[tuple[str, str]]:
+def _agy(_: str, text: str, *, strict_native=False) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     last = -1
     begin = re.compile(r"\A<USER_REQUEST>\r?\n")
@@ -147,6 +147,8 @@ def _agy(_: str, text: str) -> list[tuple[str, str]]:
             continue
         if status != "DONE":
             raise ValueError("unfinished_explicit_user_input")
+        if strict_native:
+            _require_text_only(row)
         stamp = _id(row.get("created_at"))
         if STAMPTEXT.fullmatch(stamp) is None:
             raise ValueError("invalid_step_time")
@@ -161,6 +163,10 @@ def _agy(_: str, text: str) -> list[tuple[str, str]]:
         ends = list(end.finditer(raw))
         if not head or len(ends) != 1 or ends[0].start() < head.end():
             raise ValueError("ambiguous_user_request")
+        if strict_native:
+            suffix = raw[ends[0].end():]
+            if suffix.strip() and not re.fullmatch(r"\r?\n<SYSTEM_METADATA>\r?\n[\s\S]*?\r?\n</SYSTEM_METADATA>\s*", suffix):
+                raise ValueError("UNKNOWN_USER_WRAPPER_SUFFIX")
         body = raw[head.end() : ends[0].start()]
         if not body.strip() or len(body) > MAX_CONTENT:
             raise ValueError("invalid_message_text")
@@ -172,7 +178,7 @@ def _agy(_: str, text: str) -> list[tuple[str, str]]:
     return out
 
 
-def _dsh(thread_id: str, text: str) -> list[tuple[str, str]]:
+def _dsh(thread_id: str, text: str, *, strict_native=False) -> list[tuple[str, str]]:
     parsed = _jsonl(text)
     if not parsed:
         raise ValueError("session_header_mismatch")
@@ -183,17 +189,22 @@ def _dsh(thread_id: str, text: str) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     last = -1
     for row in rows:
+        if strict_native and row.get("type") == "session":
+            raise ValueError("DUPLICATE_SESSION_HEADER")
         last = _ordered_number(row.get("seq"), last)
         if _string(row.get("type")) != "user/message":
             continue
         payload = _dict(row.get("data"))
         kind = _string(_dict(payload.get("source")).get("kind"))
         if kind == "user":
+            if strict_native:
+                _require_text_only(row, payload)
             out.append((str(last), _parts(payload.get("content"))))
     return out
 
 
-def parse(provider: str, thread_id: str, data: bytes, *, max_bytes: int = MAX_BYTES) -> list[tuple[str, str]]:
+def parse(provider: str, thread_id: str, data: bytes, *, max_bytes: int = MAX_BYTES,
+          strict_native: bool = False) -> list[tuple[str, str]]:
     """Return (native message identity, verbatim text) in source order."""
     _id(thread_id)
     if not isinstance(provider, str) or provider not in ("codex", "agy", "dsh"):
@@ -204,6 +215,14 @@ def parse(provider: str, thread_id: str, data: bytes, *, max_bytes: int = MAX_BY
         text = data.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError:
         raise ValueError("invalid_utf8") from None
+    if type(strict_native) is not bool:
+        raise ValueError("INVALID_NATIVE_MODE")
+    if strict_native:
+        if provider == "codex":
+            return _codex_rollout_native(thread_id, text)
+        if not text.endswith("\n"):
+            raise ValueError("INCOMPLETE_NATIVE_JSONL")
+        return {"agy": _agy, "dsh": _dsh}[provider](thread_id, text, strict_native=True)
     return {"codex": _codex, "agy": _agy, "dsh": _dsh}[provider](thread_id, text)
 
 
@@ -235,8 +254,93 @@ def codex_native_page(response: dict[str, object]) -> list[tuple[str, str]]:
     return parse("codex", "isolated", json.dumps({"data": items, "nextCursor": None}).encode("utf-8"))
 
 
-def parse_codex_rollout(data: bytes, *, max_bytes: int = MAX_BYTES) -> list[tuple[str, str]]:
-    """Parse an explicitly exported Codex JSONL rollout with adjacent dedup."""
+# Native desktop mode is deliberately narrower than the legacy explicit export
+# importer below. Model-facing response_item role=user may be injected system
+# context (AGENTS, environment, compaction), not a human-authored message.
+_MEDIA_KEYS = frozenset(("images","local_images","attachments","audio","video","files",
+                        "media","is_audio","voice_mode_message","text_elements",
+                        "content_parts","file_attachments","image","image_url",
+                        "input_image","input_audio","audio_url","attachment"))
+
+
+def _require_text_only(*objects):
+    for obj in objects:
+        if not isinstance(obj, dict):
+            raise ValueError("INVALID_USER_ORIGIN")
+        metadata = obj.get("metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("INVALID_USER_METADATA")
+        for part in (obj, metadata or {}):
+            for key in _MEDIA_KEYS:
+                if key in part and part[key] not in (None, False, [], {}):
+                    raise ValueError("UNSUPPORTED_NATIVE_MULTIMEDIA")
+
+
+def _codex_rollout_native(thread_id, text):
+    _id(thread_id)
+    if not text.endswith("\n"):
+        raise ValueError("INCOMPLETE_NATIVE_JSONL")
+    records = _jsonl(text)
+    if not records or records[0].get("type") != "session_meta":
+        raise ValueError("SESSION_HEADER_MISMATCH")
+    head = _dict(records[0].get("payload"))
+    if _id(head.get("id")) != thread_id:
+        raise ValueError("SESSION_HEADER_MISMATCH")
+    out = []
+    user_response_seen = False
+    for idx, row in enumerate(records[1:], 2):
+        typ = _string(row.get("type"))
+        if typ == "session_meta":
+            raise ValueError("DUPLICATE_SESSION_HEADER")
+        if typ not in ("event_msg", "response_item", "turn_context", "compacted"):
+            raise ValueError("UNKNOWN_NATIVE_RECORD_TYPE")
+        payload = _dict(row.get("payload"))
+        if typ in ("turn_context", "compacted"):
+            continue
+        kind = _string(payload.get("type"))
+        if typ == "event_msg":
+            if kind != "user_message":
+                if "user" in kind.casefold() or payload.get("role") == "user":
+                    raise ValueError("UNVERIFIED_NATIVE_USER_EVENT")
+                continue
+            _require_text_only(row, payload)
+            allowed = {"type","message","metadata","id","message_id","turn_id","timestamp"} | _MEDIA_KEYS
+            if set(payload) - allowed:
+                raise ValueError("UNKNOWN_NATIVE_USER_EVENT_FIELDS")
+            msg = _string(payload.get("message"))
+            if not msg.strip() or len(msg) > MAX_CONTENT:
+                raise ValueError("INVALID_MESSAGE_TEXT")
+            # Native line identity, not content identity: two independently
+            # emitted identical user events are TWO original messages.
+            out.append((f"msg:{idx}", msg))
+        elif payload.get("role") == "user":
+            if kind != "message":
+                raise ValueError("UNVERIFIED_NATIVE_USER_RESPONSE")
+            _require_text_only(row, payload)
+            # Validate user-facing representations, including all parts. A
+            # nearest response matching an event need not be emitted again.
+            # Unpaired representations are not independently user provenance.
+            parts = payload.get("content")
+            if not isinstance(parts, list) or not parts or len(parts) > 256:
+                raise ValueError("INVALID_MESSAGE_PARTS")
+            size = 0
+            for item in parts:
+                part = _dict(item)
+                _require_text_only(part)
+                if part.get("type") not in ("input_text", "text"):
+                    raise ValueError("UNSUPPORTED_NATIVE_MULTIMEDIA")
+                size += len(_string(part.get("text")))
+                if size > MAX_CONTENT:
+                    raise ValueError("INVALID_MESSAGE_TEXT")
+            user_response_seen = True
+    if user_response_seen and not out:
+        raise ValueError("NO_VERIFIED_NATIVE_USER_EVENT")
+    return out
+
+
+def parse_codex_rollout(data: bytes, *, max_bytes: int = MAX_BYTES,
+                        thread_id: str | None = None, strict_native: bool = False) -> list[tuple[str, str]]:
+    """Legacy explicit rollout importer by default; strict desktop mode binds native identity."""
     if not isinstance(data, bytes) or not data or type(max_bytes) is not int or not MAX_BYTES <= max_bytes <= 64 * 1024 * 1024 or len(data) > max_bytes:
         raise ValueError("invalid_input_size")
     try:
@@ -244,6 +348,12 @@ def parse_codex_rollout(data: bytes, *, max_bytes: int = MAX_BYTES) -> list[tupl
     except UnicodeDecodeError:
         raise ValueError("invalid_utf8") from None
 
+    if type(strict_native) is not bool:
+        raise ValueError("INVALID_NATIVE_MODE")
+    if strict_native:
+        if thread_id is None:
+            raise ValueError("EXPLICIT_NATIVE_THREAD_REQUIRED")
+        return _codex_rollout_native(thread_id, text)
     raw_lines = text.splitlines()
     if len(raw_lines) > MAX_ROWS:
         raise ValueError("too_many_records")

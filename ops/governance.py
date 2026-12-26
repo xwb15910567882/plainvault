@@ -606,6 +606,20 @@ def _load_init_manifest(
             return [], err
         if err is not None or data is None:
             return [], "SOURCE_TEMPLATE_UNREADABLE"
+        if rel_str == "vault/AGENTS.md":
+            # The full download has a docs/workflow.md sibling, but an init
+            # target is deliberately only a data/skill starter. Keep the
+            # source template untouched and use local navigation in both
+            # layouts without giving lint access beyond the vault.
+            data = data.replace(
+                "[../docs/workflow.md](../docs/workflow.md)".encode("utf-8"),
+                (
+                    "[本地治理规则](AI-POLICY.md) 与 [通用入口提示词](COPY_TO_YOUR_AGENT.md)。"
+                    "本初始副本仅含资料模板与技能；完整手册 \x60docs/workflow.md\x60、"
+                    "ops 和可选工具仍在原始下载工具包，未复制到本副本。需要时从原工具包打开或运行；"
+                    "无法访问时按本入口直读，不自动查找上级目录。"
+                ).encode("utf-8"),
+            )
         raw_items.append((rel_str, data))
 
     if canon_layout != LAYOUT_V2:

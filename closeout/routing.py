@@ -13,7 +13,7 @@ import json
 import os
 from typing import Callable, Protocol
 
-from .privacy import p3_safe
+from .privacy import is_safe_for_screening
 from .store import CloseoutError, Outcome, TRIGGERS, _fp, _input, _open, _source, run
 
 DIRECT_LIMIT_MESSAGES = 12
@@ -86,11 +86,13 @@ class FullscopeSelector:
         self.sender = sender
 
     def __call__(self, texts: list[str]) -> list[str | None]:
+        if not isinstance(texts, list) or any(not is_safe_for_screening(t) for t in texts):
+            # Check the complete authorized batch before any sender.ready() or
+            # partial request; a later invalid item must not start a send.
+            raise ValueError("PRIVACY_GATE_REQUIRED")
         out: list[str | None] = []
         for pos in range(0, len(texts), 6):
             chunk = texts[pos : pos + 6]
-            if any(not p3_safe(t) for t in chunk):
-                raise ValueError("PRIVACY_GATE_REQUIRED")
             left = 0
             while left < len(chunk):
                 body: list[dict[str, object]] = []
@@ -253,7 +255,7 @@ def closeout_once(
         thread,
         rows,
         choose,
-        precheck=p3_safe,
+        precheck=is_safe_for_screening,
         batch=True,
         allowed_root=allowed_root,
     )

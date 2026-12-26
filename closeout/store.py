@@ -13,6 +13,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,7 @@ import sqlite3
 from typing import Callable
 
 from .boundaries import ensure_safe_db_path
-from .privacy import MAX_SAFE_TEXT_LEN, SENSITIVE, p3_safe
+from .privacy import MAX_SAFE_TEXT_LEN, is_safe_for_screening, p3_safe
 
 PROVIDERS = {"codex", "agy", "dsh", "export"}
 TRIGGERS = {"收工", "结束工作", "收工整理个人信息"}
@@ -68,6 +69,33 @@ CREATE TABLE IF NOT EXISTS desktop_excluded(
  fingerprint TEXT NOT NULL, reason TEXT NOT NULL CHECK(reason IN ('privacy','length','selector')),
  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','recovered','dismissed')),
  PRIMARY KEY(provider,thread,message_id,fingerprint)
+);
+"""
+
+
+# Separate tables for opt-in desktop provenance. No raw historical text is
+# persisted here; candidate/review/receipt tables retain their original meaning.
+DESKTOP_PREFIX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS desktop_bookmark_prefix(
+ provider TEXT NOT NULL, thread TEXT NOT NULL, anchor TEXT NOT NULL,
+ fingerprint TEXT NOT NULL, message_count INTEGER NOT NULL,
+ prefix_sha256 TEXT NOT NULL, PRIMARY KEY(provider,thread)
+);
+"""
+DESKTOP_OBSERVATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS desktop_observation(
+ provider TEXT NOT NULL, thread TEXT NOT NULL, message_id TEXT NOT NULL,
+ fingerprint TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('observed','revisit_required')),
+ PRIMARY KEY(provider,thread,message_id,fingerprint)
+);
+"""
+DESKTOP_RECOVERY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS desktop_recovery(
+ token TEXT PRIMARY KEY, provider TEXT NOT NULL, thread TEXT NOT NULL,
+ old_anchor TEXT NOT NULL, old_fingerprint TEXT NOT NULL,
+ new_anchor TEXT NOT NULL, new_prefix_sha256 TEXT NOT NULL,
+ processed INTEGER NOT NULL, blocked INTEGER NOT NULL, added INTEGER NOT NULL
 );
 """
 
@@ -240,52 +268,289 @@ def run(
         if len(positions) != 1:
             raise CloseoutError("STALE_BOOKMARK")
         new = rows[positions[0] + 1 :]
-        if capture_excluded:
-            # Do not use executescript here: it implicitly commits the bookmark transaction.
-            cx.execute(EXCLUDED_SCHEMA)
-
-        def excluded(mid, text, reason):
-            if capture_excluded:
-                cx.execute(
-                    "INSERT OR IGNORE INTO desktop_excluded(provider,thread,message_id,fingerprint,reason) VALUES(?,?,?,?,?)",
-                    (provider, thread, mid, _fp(text), reason),
-                )
-
-        blocked = added = 0
-        items: list[tuple[str, str]] = []
-        for mid, text in new:
-            if not text.strip() or text.strip() in TRIGGERS:
-                continue
-            if len(text) > MAX_SAFE_TEXT_LEN or SENSITIVE.search(text) or not precheck(text):
-                blocked += 1
-                excluded(mid, text, "length" if len(text) > MAX_SAFE_TEXT_LEN else "privacy")
-                continue
-            items.append((mid, text))
-        decisions = select([t for _, t in items]) if batch and items else [select(t) for _, t in items]
-        if not isinstance(decisions, list) or len(decisions) != len(items):
-            raise CloseoutError("INVALID_REVIEW_BATCH")
-        for (mid, text), decision in zip(items, decisions):
-            if decision is None:
-                excluded(mid, text, "selector")
-                continue
-            if decision not in ("待确认", "待核"):
-                raise CloseoutError("UNSUPPORTED_REVIEW_DECISION")
-            wrote = cx.execute(
-                "INSERT OR IGNORE INTO candidate VALUES (?,?,?,?,?,?)",
-                (_fp(text), provider, thread, mid, text, decision),
-            )
-            added += wrote.rowcount
+        outcome = _screen_new(
+            cx, provider, thread, new, select, precheck=precheck, batch=batch,
+            capture_excluded=capture_excluded,
+        )
         if new:
             mid, text = new[-1]
             cx.execute(
                 "INSERT INTO receipt VALUES (?,?,?,?,?,?)",
-                (provider, thread, mid, len(new), blocked, added),
+                (provider, thread, mid, outcome.processed, outcome.blocked, outcome.added),
             )
             cx.execute(
                 "UPDATE bookmark SET anchor=?, fingerprint=? WHERE provider=? AND thread=?",
                 (mid, _fp(text), provider, thread),
             )
-        return Outcome(len(new), blocked, added)
+        return outcome
+
+
+def _observe_candidate(cx, provider, thread, mid, digest):
+    """Preserve distinct source locations without reviving an existing decision."""
+    origin = cx.execute(
+        "SELECT provider,thread,message_id FROM candidate WHERE fingerprint=?", (digest,),
+    ).fetchone()
+    if origin is None:
+        return
+    original = tuple(origin)
+    cx.execute(
+        "INSERT OR IGNORE INTO desktop_observation VALUES (?,?,?,?,?)",
+        (*original, digest, "observed"),
+    )
+    location = (provider, thread, mid)
+    decided = cx.execute(
+        "SELECT decision FROM review_decision WHERE fingerprint=?", (digest,),
+    ).fetchone()
+    state = "revisit_required" if location != original and decided is not None else "observed"
+    cx.execute(
+        "INSERT OR IGNORE INTO desktop_observation VALUES (?,?,?,?,?)",
+        (*location, digest, state),
+    )
+
+
+def _screen_new(cx, provider, thread, new, select, *, precheck, batch,
+                capture_excluded, observe=False):
+    """Run the same privacy/classification gates inside the caller's transaction."""
+    if capture_excluded:
+        cx.execute(EXCLUDED_SCHEMA)
+
+    def excluded(mid, text, reason):
+        if capture_excluded:
+            cx.execute(
+                "INSERT OR IGNORE INTO desktop_excluded(provider,thread,message_id,fingerprint,reason) VALUES(?,?,?,?,?)",
+                (provider, thread, mid, _fp(text), reason),
+            )
+
+    blocked = added = 0
+    items: list[tuple[str, str]] = []
+    for mid, text in new:
+        if not text.strip() or text.strip() in TRIGGERS:
+            continue
+        if not is_safe_for_screening(text) or not precheck(text):
+            blocked += 1
+            excluded(mid, text, "length" if len(text) > MAX_SAFE_TEXT_LEN else "privacy")
+            continue
+        items.append((mid, text))
+    decisions = select([t for _, t in items]) if batch and items else [select(t) for _, t in items]
+    if not isinstance(decisions, list) or len(decisions) != len(items):
+        raise CloseoutError("INVALID_REVIEW_BATCH")
+    for (mid, text), decision in zip(items, decisions):
+        digest = _fp(text)
+        if decision is None:
+            excluded(mid, text, "selector")
+        else:
+            if decision not in ("待确认", "待核"):
+                raise CloseoutError("UNSUPPORTED_REVIEW_DECISION")
+            wrote = cx.execute(
+                "INSERT OR IGNORE INTO candidate VALUES (?,?,?,?,?,?)",
+                (digest, provider, thread, mid, text, decision),
+            )
+            added += wrote.rowcount
+        if observe:
+            # Even a selector skip is a new observation of an already-known
+            # candidate. Never store excluded text in the observation ledger.
+            _observe_candidate(cx, provider, thread, mid, digest)
+    return Outcome(len(new), blocked, added)
+
+
+def _prefix_digest(rows: list[tuple[str, str]]) -> str:
+    """Unambiguous ordered ID + exact text-SHA256 binding."""
+    return _fp(json.dumps(
+        [[mid, _fp(text)] for mid, text in rows], separators=(",", ":"),
+    ))
+
+
+def _table_exists(cx, name):
+    return cx.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,),
+    ).fetchone() is not None
+
+
+def _desktop_state(cx, provider, thread):
+    bm = cx.execute(
+        "SELECT anchor,fingerprint FROM bookmark WHERE provider=? AND thread=?",
+        (provider, thread),
+    ).fetchone()
+    proof = None
+    if _table_exists(cx, "desktop_bookmark_prefix"):
+        proof = cx.execute(
+            "SELECT anchor,fingerprint,message_count,prefix_sha256 FROM desktop_bookmark_prefix "
+            "WHERE provider=? AND thread=?", (provider, thread),
+        ).fetchone()
+    return bm, proof
+
+
+def _verified_position(rows, bm, proof):
+    if proof is None:
+        raise CloseoutError("UNPROVEN_BOOKMARK")
+    count = proof["message_count"]
+    if (
+        tuple(bm) != (proof["anchor"], proof["fingerprint"])
+        or type(count) is not int or not 1 <= count <= len(rows)
+        or rows[count - 1][0] != bm["anchor"]
+        or _fp(rows[count - 1][1]) != bm["fingerprint"]
+        or _prefix_digest(rows[:count]) != proof["prefix_sha256"]
+    ):
+        raise CloseoutError("STALE_BOOKMARK")
+    return count
+
+
+def _recovery_digest(path, provider, thread, rows, bm, proof):
+    # Binds the user's explicit recovery choice to the exact current snapshot,
+    # database and old bookmark/proof. This is not a cryptographic owner signature.
+    return _fp(json.dumps([
+        "desktop-recovery-v1", str(path), provider, thread, list(bm),
+        list(proof) if proof is not None else None, len(rows), _prefix_digest(rows),
+    ], separators=(",", ":")))
+
+
+def desktop_recovery_token(db, provider, thread, rows, *, allowed_root=None) -> str:
+    """Read-only recovery preview token for a stale/unproven, nonempty selected session.
+
+    The caller must show the user the scope and get explicit consent before
+    passing this token to process_incremental. Never use it for automatic rescan.
+    """
+    _source(provider, thread)
+    rows = _input(rows)
+    if not rows or any(mid == "START" for mid, _ in rows):
+        raise CloseoutError("INVALID_RECOVERY_SNAPSHOT")
+    path = _resolve_db_path(db, create=False, allowed_root=allowed_root)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as cx:
+        cx.row_factory = sqlite3.Row
+        cx.execute("BEGIN")
+        bm, proof = _desktop_state(cx, provider, thread)
+        if bm is None:
+            raise CloseoutError("NO_BOOKMARK")
+        try:
+            _verified_position(rows, bm, proof)
+        except CloseoutError:
+            pass
+        else:
+            raise CloseoutError("RECOVERY_NOT_NEEDED")
+        return _recovery_digest(path, provider, thread, rows, bm, proof)
+
+
+def desktop_observations(db, *, fingerprint=None, allowed_root=None, limit=None) -> list[dict[str, object]]:
+    """Return metadata only; by default insertion order, with limit newest first."""
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 1000):
+        raise CloseoutError("INVALID_OBSERVATION_LIMIT")
+    if fingerprint is not None and (
+        not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+    ):
+        raise CloseoutError("INVALID_FINGERPRINT")
+    path = _resolve_db_path(db, create=True, allowed_root=allowed_root)
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as cx:
+        cx.row_factory = sqlite3.Row
+        if not _table_exists(cx, "desktop_observation"):
+            return []
+        sql = "SELECT provider,thread,message_id,fingerprint,state FROM desktop_observation"
+        arguments = ()
+        if fingerprint is not None:
+            sql += " WHERE fingerprint=?"
+            arguments = (fingerprint,)
+        if limit is None:
+            sql += " ORDER BY rowid"
+        else:
+            sql += " ORDER BY rowid DESC LIMIT ?"
+            arguments += (limit,)
+        return [dict(row) for row in cx.execute(sql, arguments)]
+
+
+def _process_desktop(db, provider, thread, rows, select, *, initial_anchor,
+                     recovery_token, precheck, batch, capture_excluded, allowed_root):
+    if any(mid == "START" for mid, _ in rows):
+        raise CloseoutError("INVALID_OR_DUPLICATE_MESSAGE")
+    path = _resolve_db_path(db, create=True, allowed_root=allowed_root)
+    if not path.is_file() and not rows and initial_anchor is None and recovery_token is None:
+        return ScreenSummary(0, 0, 0, 1, None)
+    with closing(_open(path, create=True, allowed_root=allowed_root)) as cx, cx:
+        # Single transaction: enrollment, candidate/observation writes, proof,
+        # and optional recovery consumption either all succeed or all roll back.
+        bm, proof = _desktop_state(cx, provider, thread)
+        resumed_from = None
+        recovered = False
+        if bm is None:
+            if recovery_token is not None:
+                raise CloseoutError("NO_BOOKMARK")
+            if proof is not None:
+                raise CloseoutError("STALE_BOOKMARK")
+            if not rows:
+                return ScreenSummary(0, 0, 0, 1, None)
+            if initial_anchor is None:
+                raise CloseoutError("INITIAL_ANCHOR_REQUIRED")
+            if initial_anchor == "START":
+                position = 0
+                resumed_from = "从头开始"
+            else:
+                positions = [
+                    i + 1 for i, (mid, text) in enumerate(rows[:-1])
+                    if mid == initial_anchor and text.strip() in TRIGGERS
+                ]
+                if len(positions) != 1:
+                    raise CloseoutError("INVALID_INITIAL_ANCHOR")
+                position = positions[0]
+                resumed_from = f"第 {position} 条（明确选择历史收工锚）"
+        else:
+            if initial_anchor is not None:
+                raise CloseoutError("INITIAL_ANCHOR_NOT_APPLICABLE")
+            try:
+                position = _verified_position(rows, bm, proof)
+            except CloseoutError:
+                if recovery_token is None:
+                    raise
+                if not rows:
+                    raise CloseoutError("INVALID_RECOVERY_SNAPSHOT")
+                if recovery_token != _recovery_digest(path, provider, thread, rows, bm, proof):
+                    raise CloseoutError("INVALID_RECOVERY_TOKEN")
+                recovered = True
+                position = 0
+                resumed_from = "明确授权回补本会话"
+            else:
+                if recovery_token is not None:
+                    raise CloseoutError("RECOVERY_NOT_NEEDED")
+        if position == len(rows):
+            return ScreenSummary(0, 0, 0, 1, resumed_from)
+        for schema in (DESKTOP_PREFIX_SCHEMA, DESKTOP_OBSERVATION_SCHEMA, DESKTOP_RECOVERY_SCHEMA):
+            cx.execute(schema)
+        if recovered and cx.execute(
+            "SELECT 1 FROM desktop_recovery WHERE token=?", (recovery_token,),
+        ).fetchone() is not None:
+            raise CloseoutError("INVALID_RECOVERY_TOKEN")
+        new = rows[position:]
+        outcome = _screen_new(
+            cx, provider, thread, new, select, precheck=precheck, batch=batch,
+            capture_excluded=capture_excluded, observe=True,
+        )
+        mid, text = rows[-1]
+        digest = _fp(text)
+        prefix = _prefix_digest(rows)
+        # Recovery can revisit an old anchor; preserve its original receipt,
+        # and store the distinct recovery outcome below.
+        cx.execute(
+            "INSERT OR IGNORE INTO receipt VALUES (?,?,?,?,?,?)",
+            (provider, thread, mid, outcome.processed, outcome.blocked, outcome.added),
+        )
+        cx.execute(
+            "INSERT INTO bookmark VALUES (?,?,?,?) ON CONFLICT(provider,thread) DO UPDATE SET "
+            "anchor=excluded.anchor,fingerprint=excluded.fingerprint",
+            (provider, thread, mid, digest),
+        )
+        cx.execute(
+            "INSERT INTO desktop_bookmark_prefix VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(provider,thread) DO UPDATE SET anchor=excluded.anchor,"
+            "fingerprint=excluded.fingerprint,message_count=excluded.message_count,"
+            "prefix_sha256=excluded.prefix_sha256",
+            (provider, thread, mid, digest, len(rows), prefix),
+        )
+        if recovered:
+            cx.execute(
+                "INSERT INTO desktop_recovery VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (recovery_token, provider, thread, bm["anchor"], bm["fingerprint"], mid, prefix,
+                 outcome.processed, outcome.blocked, outcome.added),
+            )
+        return ScreenSummary(outcome.processed, outcome.blocked, outcome.added, 0, resumed_from)
 
 
 def _last_trigger_index(rows: list[tuple[str, str]]) -> int | None:
@@ -303,14 +568,29 @@ def process_incremental(
     select: Callable,
     *,
     smart_resume: bool = True,
+    desktop_mode: bool = False,
+    initial_anchor: str | None = None,
+    recovery_token: str | None = None,
     precheck: Callable[[str], bool] = p3_safe,
     batch: bool = True,
     capture_excluded: bool = False,
     allowed_root: str | os.PathLike[str] | None = None,
 ) -> ScreenSummary:
-    """Screen one explicitly selected session incrementally using smart-resume and privacy gates."""
+    """Screen a selected session.
+
+    Legacy callers preserve smart-resume. Opt-in desktop callers require an
+    explicit initial choice and strict ordered prefix proof, never auto-rescan.
+    """
     _source(provider, thread)
     rows = _input(rows)
+    if desktop_mode:
+        return _process_desktop(
+            db, provider, thread, rows, select, initial_anchor=initial_anchor,
+            recovery_token=recovery_token, precheck=precheck, batch=batch,
+            capture_excluded=capture_excluded, allowed_root=allowed_root,
+        )
+    if initial_anchor is not None or recovery_token is not None:
+        raise CloseoutError("DESKTOP_MODE_REQUIRED")
     if not rows:
         return ScreenSummary(0, 0, 0, 1, None)
 

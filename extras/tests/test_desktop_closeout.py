@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from extras.desktop_sources import discover, read_selected, SourceError
-from extras.desktop_review import list_excluded, inspect_excluded, resolve_excluded, decide_batch, export_desktop_batch
+from extras.desktop_review import list_excluded, inspect_excluded, resolve_excluded, decide_batch, export_desktop_batch, inspect_review_row
 from closeout.store import process_incremental, pending, get_bookmark, CloseoutError
 
 def jlines(*rows):
@@ -31,7 +31,7 @@ class DesktopCloseoutTests(unittest.TestCase):
     def source(self,provider,rows=None):
         if provider=="codex":
             p=self.codex/"2026"/"12"/"26"/f"rollout-2026-12-26T00-00-00-{self.tid}.jsonl"
-            data=jlines({"type":"event_msg","payload":{"type":"user_message","message":"收工"}},{"type":"event_msg","payload":{"type":"user_message","message":"长期喜欢中文"}})
+            data=jlines({"type":"session_meta","payload":{"id":self.tid}},{"type":"event_msg","payload":{"type":"user_message","message":"收工"}},{"type":"event_msg","payload":{"type":"user_message","message":"长期喜欢中文"}})
         elif provider=="agy":
             p=self.agy/self.tid/".system_generated"/"logs"/"transcript.jsonl"
             data=jlines({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":1,"created_at":"2026-12-26T00:00:00Z","content":"<USER_REQUEST>\n长期喜欢中文\n</USER_REQUEST>"})
@@ -72,14 +72,14 @@ class DesktopCloseoutTests(unittest.TestCase):
         self.assertNotIn(b"FAKE_ONLY",self.db.read_bytes())
         safe=next(x for x in exc if x["reason"]=="selector")
         private=next(x for x in exc if x["reason"]=="privacy")
-        self.assertEqual(inspect_excluded(safe,rows),"长期阅读英语")
-        with self.assertRaises(ValueError): inspect_excluded(safe,[("c","changed")])
-        with self.assertRaises(ValueError): resolve_excluded(self.work,self.db,private,rows,recover=True)
-        resolve_excluded(self.work,self.db,safe,rows,recover=True)
+        self.assertEqual(inspect_excluded(safe,rows,source_provider="codex",source_thread=self.tid),"长期阅读英语")
+        with self.assertRaises(ValueError): inspect_excluded(safe,[("c","changed")],source_provider="codex",source_thread=self.tid)
+        with self.assertRaises(ValueError): resolve_excluded(self.work,self.db,private,rows,recover=True,source_provider="codex",source_thread=self.tid)
+        resolve_excluded(self.work,self.db,safe,rows,recover=True,source_provider="codex",source_thread=self.tid)
         self.assertEqual(len(pending(self.db,allowed_root=self.work)),2)
         items=pending(self.db,allowed_root=self.work)
         with self.assertRaises(ValueError): decide_batch(self.work,self.db,[(items[0]["fingerprint"],"approved")],set())
-        decide_batch(self.work,self.db,[(items[0]["fingerprint"],"approved"),(items[1]["fingerprint"],"rejected")],{i["fingerprint"] for i in items})
+        decide_batch(self.work,self.db,[(items[0]["fingerprint"],"approved"),(items[1]["fingerprint"],"rejected")],{i["fingerprint"]:inspect_review_row(self.work,self.db,i["fingerprint"])[1] for i in items})
         self.assertEqual(pending(self.db,allowed_root=self.work),[])
     def test_failed_classifier_transaction_preserves_bookmark_and_pointers(self):
         rows=[("a","收工"),("b","长期喜欢中文")]
@@ -94,12 +94,12 @@ class DesktopCloseoutTests(unittest.TestCase):
         process_incremental(self.db,"codex",self.tid,rows,lambda xs:["待核"]*len(xs),allowed_root=self.work,capture_excluded=True)
         items=pending(self.db,allowed_root=self.work)
         first,second=items
-        decide_batch(self.work,self.db,[(first["fingerprint"],"approved")],{first["fingerprint"]})
+        decide_batch(self.work,self.db,[(first["fingerprint"],"approved")],{first["fingerprint"]:inspect_review_row(self.work,self.db,first["fingerprint"])[1]})
         result=export_desktop_batch(self.work,self.db)
         data=json.loads(Path(result["json_path"]).read_text(encoding="utf-8"))
         self.assertEqual([i["content"] for i in data["candidates"]],["长期喜欢中文"])
         with self.assertRaises(ValueError): export_desktop_batch(self.work,self.db)
-        decide_batch(self.work,self.db,[(second["fingerprint"],"approved")],{second["fingerprint"]})
+        decide_batch(self.work,self.db,[(second["fingerprint"],"approved")],{second["fingerprint"]:inspect_review_row(self.work,self.db,second["fingerprint"])[1]})
         result=export_desktop_batch(self.work,self.db)
         data=json.loads(Path(result["json_path"]).read_text(encoding="utf-8"))
         self.assertEqual([i["content"] for i in data["candidates"]],["长期阅读英语"])
@@ -119,7 +119,7 @@ class DesktopCloseoutTests(unittest.TestCase):
         with self.assertRaises(ValueError): controller.screen([])
         sessions=controller.refresh({"codex":self.codex},days=1)
         self.assertEqual(len(sessions),1)
-        self.assertEqual(controller.screen([sessions[0]])[0].added,1)
+        self.assertEqual(controller.screen([sessions[0]],initial_choices={("codex",self.tid):"START"})[0].added,1)
         self.assertEqual(len(controller.pending()),1)
         with self.assertRaises(ValueError): controller.refresh({"codex":self.work},days=1)
         with self.assertRaises(ValueError): DesktopController(self.codex).refresh({"codex":self.codex},days=1)
@@ -155,8 +155,8 @@ class DesktopCloseoutTests(unittest.TestCase):
         rows=[("a","收工"),("b","密码: FAKE_ONLY"),("c","长期阅读英语")]
         process_incremental(self.db,"codex",self.tid,rows,lambda xs:[None],allowed_root=self.work,capture_excluded=True)
         p=next(x for x in list_excluded(self.work,self.db) if x["reason"]=="privacy")
-        with self.assertRaises(ValueError): resolve_excluded(self.work,self.db,p,rows,recover=True)
-        resolve_excluded(self.work,self.db,p,rows,recover=False)
+        with self.assertRaises(ValueError): resolve_excluded(self.work,self.db,p,rows,recover=True,source_provider="codex",source_thread=self.tid)
+        resolve_excluded(self.work,self.db,p,rows,recover=False,source_provider="codex",source_thread=self.tid)
         self.assertNotIn(b"FAKE_ONLY",self.db.read_bytes())
     def test_desktop_bare_secret_not_sent_saved_or_previewed(self):
         from extras.desktop_closeout import DesktopController
@@ -170,7 +170,7 @@ class DesktopCloseoutTests(unittest.TestCase):
         def pick(xs):
             captured.extend(xs)
             return ["待核"]*len(xs)
-        c.screen([item],selector=pick)
+        c.screen([item],selector=pick,initial_choices={("codex",self.tid):"START"})
         self.assertNotIn(fake,captured)
         self.assertNotIn(fake.encode(),c.db.read_bytes())
         self.assertNotIn(fake,c.preview(item))
@@ -201,7 +201,7 @@ class DesktopCloseoutTests(unittest.TestCase):
         p=self.source("codex")
         c=DesktopController(self.work)
         item=c.refresh({"codex":self.codex})[0]
-        c.screen([item],selector=lambda xs:[None]*len(xs))
+        c.screen([item],selector=lambda xs:[None]*len(xs),initial_choices={("codex",self.tid):"START"})
         ptr=c.exclusions()[0]
         old=time.time()-86400*15
         os.utime(p,(old,old))
@@ -212,7 +212,7 @@ class DesktopCloseoutTests(unittest.TestCase):
         from contextlib import closing
         from extras.desktop_closeout import DesktopController
         c=DesktopController(self.work); self.source("codex")
-        item=c.refresh({"codex":self.codex})[0]; c.screen([item])
+        item=c.refresh({"codex":self.codex})[0]; c.screen([item],initial_choices={("codex",self.tid):"START"})
         with closing(sqlite3.connect(c.db)) as cx,cx:
             cx.execute("CREATE TRIGGER bad AFTER INSERT ON review_decision BEGIN UPDATE review_decision SET decision='approved'; END")
         with self.assertRaisesRegex(ValueError,"UNEXPECTED_DB_SCHEMA"):
