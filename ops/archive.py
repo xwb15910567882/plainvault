@@ -771,9 +771,14 @@ def _extract_structured_cold_meta(rel_posix: str, raw: bytes) -> dict[str, objec
     if not rel_posix.casefold().endswith(".md"):
         return empty
     try:
-        head = raw[:8192].decode("utf-8-sig", errors="ignore")
-    except Exception:
-        return empty
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return {
+            "date_basis": None,
+            "direct_successor": None,
+            "subsequent_batch": None,
+            "meta_issues": ["UNDECODABLE_TEXT"],
+        }
 
     valid_dates: set[str] = set()
     invalid_date_found = False
@@ -781,7 +786,7 @@ def _extract_structured_cold_meta(rel_posix: str, raw: bytes) -> dict[str, objec
     batch_values: dict[str, str] = {}
     active_fence: tuple[str, int] | None = None
 
-    for raw_line in head.splitlines():
+    for raw_line in text.splitlines():
         stripped = raw_line.strip()
         if active_fence is not None:
             fc, fl = active_fence

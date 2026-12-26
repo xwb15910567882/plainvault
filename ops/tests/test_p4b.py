@@ -713,6 +713,105 @@ class P4bTests(unittest.TestCase):
         self.assertEqual(p_g["status"], PASS)
         self.assertFalse(p_g["can_move"])
 
+    def test_archive_plan_full_body_conflict_scan_after_8192_bytes(self) -> None:
+        v = self.work / "arch-r3-vault"
+        (v / "projects" / "alpha").mkdir(parents=True)
+        (v / "AI-INDEX.md").write_text(
+            "| Alpha | 拆分 | [README](projects/alpha/README.md) | [CURRENT](projects/alpha/CURRENT.md) |\n",
+            encoding="utf-8",
+        )
+        (v / "projects" / "alpha" / "README.md").write_text("Alpha\n", encoding="utf-8")
+        (v / "projects" / "alpha" / "CURRENT.md").write_text("Current\n", encoding="utf-8")
+
+        filler = ("x" * 8300) + "\n"
+        conflict_cases = [
+            (
+                "late-date-conflict",
+                "doc-v1.0.md",
+                "接替日期: 2026-01-01\n后续批次: B1\n" + filler + "接替日期: 2027-01-01\n",
+                "CONFLICTING_DATE_BASIS",
+            ),
+            (
+                "late-batch-conflict",
+                "doc-v1.0.md",
+                "接替日期: 2026-01-01\n后续批次: B1\n" + filler + "后续批次: B2\n",
+                "CONFLICTING_BATCH_METADATA",
+            ),
+            (
+                "late-successor-conflict",
+                "temp-card-01.md",
+                "接替日期: 2026-01-01\n直接接替: B1\n" + filler + "直接接替: B2\n",
+                "CONFLICTING_SUCCESSION_METADATA",
+            ),
+        ]
+        for case_name, fname, body, exp_issue in conflict_cases:
+            cdir = v / "projects" / f"cold-r3-{case_name}"
+            cdir.mkdir()
+            (cdir / fname).write_text(body, encoding="utf-8")
+            out_p = self.work / f"plan-r3-{case_name}.json"
+            p_res, code = run_archive_plan(
+                str(v),
+                f"projects/cold-r3-{case_name}",
+                str(out_p),
+                today_str="2026-12-26",
+                media_id="DISK-01",
+                copy_verified=True,
+            )
+            self.assertEqual(code, 1, (case_name, p_res))
+            self.assertEqual(p_res["status"], UNKNOWN, (case_name, p_res))
+            self.assertEqual(p_res["reason"], "INSUFFICIENT_COLD_ARCHIVE_EVIDENCE", (case_name, p_res))
+            self.assertFalse(p_res["can_move"], case_name)
+            self.assertIn(exp_issue, p_res["evidence_issues"], (case_name, p_res))
+            plan_doc = json.loads(out_p.read_text(encoding="utf-8"))
+            self.assertFalse(plan_doc["can_move"], case_name)
+            self.assertTrue(all(it["can_move"] is False for it in plan_doc["items"]), case_name)
+
+        # Same-length non-conflicting positive control
+        ok_dir = v / "projects" / "cold-r3-ok"
+        ok_dir.mkdir()
+        (ok_dir / "doc-v1.0.md").write_text("接替日期: 2026-01-01\n后续批次: B1\n" + filler, encoding="utf-8")
+        (ok_dir / "temp-card-01.md").write_text("接替日期: 2026-01-01\n直接接替: B1\n" + filler, encoding="utf-8")
+        out_ok = self.work / "plan-r3-ok.json"
+        p_ok, c_ok = run_archive_plan(
+            str(v),
+            "projects/cold-r3-ok",
+            str(out_ok),
+            today_str="2026-12-26",
+            media_id="DISK-01",
+            copy_verified=True,
+        )
+        self.assertEqual(c_ok, 0, p_ok)
+        self.assertEqual(p_ok["status"], PASS)
+        self.assertEqual(p_ok["evidence_issues"], [])
+        self.assertFalse(p_ok["can_move"])
+        plan_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+        self.assertFalse(plan_ok["can_move"])
+        self.assertTrue(all(it["can_move"] is False for it in plan_ok["items"]))
+
+        # Undecodable bytes after 8192 bytes must fail closed
+        bad_dir = v / "projects" / "cold-r3-undecodable"
+        bad_dir.mkdir()
+        (bad_dir / "doc-v1.0.md").write_bytes(
+            "接替日期: 2026-01-01\n后续批次: B1\n".encode("utf-8") + filler.encode("ascii") + b"\xff\xfe\n"
+        )
+        out_bad = self.work / "plan-r3-undecodable.json"
+        p_bad, c_bad = run_archive_plan(
+            str(v),
+            "projects/cold-r3-undecodable",
+            str(out_bad),
+            today_str="2026-12-26",
+            media_id="DISK-01",
+            copy_verified=True,
+        )
+        self.assertEqual(c_bad, 1, p_bad)
+        self.assertEqual(p_bad["status"], UNKNOWN)
+        self.assertEqual(p_bad["reason"], "INSUFFICIENT_COLD_ARCHIVE_EVIDENCE")
+        self.assertIn("UNDECODABLE_TEXT", p_bad["evidence_issues"])
+        self.assertFalse(p_bad["can_move"])
+        plan_bad = json.loads(out_bad.read_text(encoding="utf-8"))
+        self.assertFalse(plan_bad["can_move"])
+        self.assertTrue(all(it["can_move"] is False for it in plan_bad["items"]))
+
     def test_locks_interrupted_enum_and_cli_smoke(self) -> None:
         # Non-Windows returns UNKNOWN
         with mock.patch("ops.locks.os.name", "posix"):
