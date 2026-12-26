@@ -34,6 +34,12 @@ else:
 V = re.compile(r"(?<![A-Za-z0-9])V\d+(?:\.\d+){1,5}(?!\d|\.\d)", re.I)
 HEAD = re.compile(r"^(?:\*\*现行(?:接力|依据)(?:（[^*\r\n]{1,40}）)?｜|- \*\*现行依据\*\*[：:])")
 LINK = re.compile(r"\[([^\]\r\n]+)\]\((?:<([^<>\r\n]+)>|([^()\r\n]+))\)")
+_INDEX_LINK_RE = re.compile(
+    r"\[([^\]\r\n]*)\]\((?:<([^<>\r\n]+)>(?:[ \t]+(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|\([^()\r\n]*\)))?|([^()\r\n]+))\)"
+)
+_OPTIONAL_TITLE_RE = re.compile(
+    r"^(.*?)[ \t]+(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|\([^()\r\n]*\))[ \t]*$"
+)
 PROJECT = r"\]\(<?{folder}/([^/\\<>()\r\n]+)/README\.md>?\)"
 ID = re.compile(r"^Sentinel_[A-Za-z0-9_-]{6,100}$")
 COMMUNITY_ID = re.compile(r"D-[0-9]{3,8}")
@@ -110,8 +116,13 @@ def parse_registered_projects(index_text: str, expected_folder: str) -> list[str
             if marker[0] != "`" or "`" not in info:
                 fence = marker
                 continue
-        for _label, a, b in LINK.findall(raw_line):
-            raw_t = (a or b).strip()
+        for _label, a, b in _INDEX_LINK_RE.findall(raw_line):
+            if a:
+                raw_t = a.strip()
+            else:
+                plain = b.strip()
+                m_title = _OPTIONAL_TITLE_RE.match(plain)
+                raw_t = m_title.group(1).strip() if m_title else plain
             cleaned = raw_t.split("#", 1)[0].split("?", 1)[0].strip().replace("%20", " ")
             if not cleaned or cleaned.startswith("#"):
                 continue
@@ -131,11 +142,17 @@ def parse_registered_projects(index_text: str, expected_folder: str) -> list[str
             if seg0_key in targets and seg0_key != exp_key:
                 require(False, f"INDEX_LAYOUT_MISMATCH: AI-INDEX.md 指向非当前布局目录 {seg0}")
             if seg0_key == exp_key:
-                if len(parts) == 3 and parts[2] == "README.md" and parts[1]:
+                if (
+                    len(parts) == 3
+                    and parts[2] == "README.md"
+                    and parts[1]
+                    and '"' not in cleaned
+                    and "'" not in cleaned
+                ):
                     if parts[1] not in seen:
                         seen.add(parts[1])
                         names.append(parts[1])
-                elif parts[-1].casefold() == "readme.md":
+                elif "readme.md" in parts[-1].casefold() or '"' in cleaned or "'" in cleaned:
                     require(False, "INDEX_PROJECT_LINK_UNRECOGNIZED: AI-INDEX.md 包含无法可靠解析的项目入口链接")
     return names
 

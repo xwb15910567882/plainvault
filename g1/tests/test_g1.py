@@ -2023,12 +2023,15 @@ class V2LayoutSyncTests(unittest.TestCase):
         self.assertEqual(solo_res["status"], "BASELINE")
         self.assertEqual(solo_res["next_state"]["known"], ["demo-v2"])
 
-        # Same split project via normalized link variants (plain, ./, #anchor, ?query) MUST all enroll demo-v2
+        # Same split project via normalized link variants (plain, ./, #anchor, ?query, empty label, titles)
         for vlabel, idx_entry in (
             ("plain", "[demo-v2](02-Projects-项目/demo-v2/README.md)\n"),
             ("dot-slash", "[demo-v2](./02-Projects-项目/demo-v2/README.md)\n"),
             ("anchor", "[demo-v2](02-Projects-项目/demo-v2/README.md#intro)\n"),
             ("query", "[demo-v2](02-Projects-项目/demo-v2/README.md?view=1)\n"),
+            ("empty-label", "[](02-Projects-项目/demo-v2/README.md)\n"),
+            ("titled-dquote", '[demo-v2](02-Projects-项目/demo-v2/README.md "Intro")\n'),
+            ("empty-angle-title", "[](<02-Projects-项目/demo-v2/README.md#intro> 'Intro')\n"),
         ):
             v_norm, _ = self._build_v2_project(f"v2-norm-{vlabel}")
             (v_norm / "AI-INDEX.md").write_text(idx_entry, encoding="utf-8")
@@ -2042,16 +2045,26 @@ class V2LayoutSyncTests(unittest.TestCase):
             self.assertEqual(saved_n["known"], ["demo-v2"], vlabel)
             self.assertIn("demo-v2", saved_n["trusted"], vlabel)
 
-        # Malformed nested README link under current project root fails closed (no empty baseline)
-        v_bad_r, _ = self._build_v2_project("v2-nested-readme")
-        (v_bad_r / "AI-INDEX.md").write_text("[bad](02-Projects-项目/a/b/README.md)\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "INDEX_PROJECT_LINK_UNRECOGNIZED"):
-            gap_check.inspect(v_bad_r, None, today=self.TODAY, init=True, layout="v2")
-        sf_br = self.work / "nested-readme.json"
-        out_br, code_br = guard_state.run_guard_state(str(v_bad_r), str(sf_br), "2027-01-01", init=True, layout="v2")
-        self.assertEqual(code_br, 2)
-        self.assertIn("INDEX_PROJECT_LINK_UNRECOGNIZED", out_br["reason"])
-        self.assertFalse(sf_br.exists())
+        # Empty-label cross-layout link MUST still be rejected
+        v_ec, _ = self._build_v2_project("v2-empty-cross")
+        (v_ec / "AI-INDEX.md").write_text("[](projects/old/README.md)\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "INDEX_LAYOUT_MISMATCH"):
+            gap_check.inspect(v_ec, None, today=self.TODAY, init=True, layout="v2")
+
+        # Malformed nested README link & unclosed title under current project root fail closed (no empty baseline)
+        for mlabel, mline in (
+            ("nested-readme", "[bad](02-Projects-项目/a/b/README.md)\n"),
+            ("unclosed-title", '[demo-v2](02-Projects-项目/demo-v2/README.md "unclosed)\n'),
+        ):
+            v_bad_r, _ = self._build_v2_project(f"v2-{mlabel}")
+            (v_bad_r / "AI-INDEX.md").write_text(mline, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "INDEX_PROJECT_LINK_UNRECOGNIZED", msg=mlabel):
+                gap_check.inspect(v_bad_r, None, today=self.TODAY, init=True, layout="v2")
+            sf_br = self.work / f"{mlabel}.json"
+            out_br, code_br = guard_state.run_guard_state(str(v_bad_r), str(sf_br), "2027-01-01", init=True, layout="v2")
+            self.assertEqual(code_br, 2, mlabel)
+            self.assertIn("INDEX_PROJECT_LINK_UNRECOGNIZED", out_br["reason"], mlabel)
+            self.assertFalse(sf_br.exists(), mlabel)
 
         # Unreadable vault root enumeration fails closed (never swallowed)
         sf_unr = self.work / "unr-state.json"
