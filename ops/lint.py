@@ -733,6 +733,21 @@ def promote_lint_report(
                 "previous_preserved": True,
             }, 2
 
+    # Half-pair prior state cannot prove same-run identity/digest; refuse cleanly without touching disk.
+    active_exists = active_report_path.exists()
+    receipt_exists = receipt_path.exists()
+    if active_exists != receipt_exists:
+        return {
+            "schema": 1,
+            "status": UNKNOWN,
+            "reason": "INCOMPLETE_PREVIOUS_PAIR",
+            "promoted": False,
+            "previous_preserved": False,
+            "previous_pair_complete": False,
+            "files_unchanged": True,
+            "rolled_back": False,
+        }, 1
+
     effective_prev = previous_receipt
     if effective_prev is None:
         disk_prev, dp_err = _load_existing_receipt(receipt_path)
@@ -925,7 +940,7 @@ def promote_lint_report(
             prev_bytes=prev_active_bytes,
             prev_sha=prev_active_sha,
         )
-        # Verify BOTH files on disk match prior paired state before claiming previous_preserved=True.
+        # Verify BOTH files on disk match prior COMPLETE paired state before claiming previous_preserved=True.
         pair_preserved = False
         try:
             if prev_active_bytes is None and prev_receipt_bytes is None:
@@ -942,10 +957,6 @@ def promote_lint_report(
                         and r_obj.get("runId") == a_obj.get("run_id")
                         and r_obj.get("report_sha256") == a_obj.get("report_sha256")
                     )
-            else:
-                a_ok = (active_report_path.read_bytes() == prev_active_bytes) if prev_active_bytes is not None else (not active_report_path.exists())
-                r_ok_prev = (receipt_path.read_bytes() == prev_receipt_bytes) if prev_receipt_bytes is not None else (not receipt_path.exists())
-                pair_preserved = a_ok and r_ok_prev
         except (OSError, ValueError, UnicodeDecodeError):
             pair_preserved = False
         return {

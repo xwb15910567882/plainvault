@@ -1073,6 +1073,70 @@ class LintTests(unittest.TestCase):
             self.assertEqual(act_p.read_bytes(), old_act_bytes, label)
             self.assertEqual(rec_p.read_bytes(), old_rec_bytes, label)
 
+    def test_p3_review3_incomplete_previous_pair_rejected(self) -> None:
+        v = self.work / "r3-half-pair"
+        _build_v2_vault(v)
+        p_dir = self.work / "prom-half"
+        p_dir.mkdir()
+        s_old = p_dir / "s-old.json"
+        s_new = p_dir / "s-new.json"
+        t0 = datetime.now(timezone.utc) - timedelta(seconds=2)
+        run_lint(str(v), json_out=str(s_old), run_id="hp-old", today_str="2026-12-26")
+        run_lint(str(v), json_out=str(s_new), run_id="hp-new", today_str="2026-12-26")
+        t1 = datetime.now(timezone.utc) + timedelta(seconds=2)
+
+        # Case 1: active.json exists, receipt.json missing
+        d1 = p_dir / "active-only"
+        d1.mkdir()
+        act1 = d1 / "active.json"
+        rec1 = d1 / "receipt.json"
+        act1.write_bytes(s_old.read_bytes())
+        old_act1 = act1.read_bytes()
+        out1, code1 = promote_lint_report(
+            s_new, act1, rec1, expected_run_id="hp-new", expected_exit_code=0, started_at=t0, completed_at=t1
+        )
+        self.assertEqual(code1, 1, out1)
+        self.assertEqual(out1["status"], UNKNOWN)
+        self.assertEqual(out1["reason"], "INCOMPLETE_PREVIOUS_PAIR")
+        self.assertFalse(out1["promoted"])
+        self.assertFalse(out1["previous_preserved"])
+        self.assertFalse(out1["previous_pair_complete"])
+        self.assertTrue(out1["files_unchanged"])
+        self.assertFalse(out1["rolled_back"])
+        self.assertEqual(act1.read_bytes(), old_act1)
+        self.assertFalse(rec1.exists())
+        self.assertEqual(list(d1.glob(".tmp-*")), [])
+
+        # Case 2: receipt.json exists, active.json missing
+        d2 = p_dir / "receipt-only"
+        d2.mkdir()
+        act2 = d2 / "active.json"
+        rec2 = d2 / "receipt.json"
+        # First create a valid receipt via clean full promotion in a separate dir
+        d_ok = p_dir / "full-ok"
+        d_ok.mkdir()
+        ok_rec, ok_c = promote_lint_report(
+            s_old, d_ok / "active.json", d_ok / "receipt.json",
+            expected_run_id="hp-old", expected_exit_code=0, started_at=t0, completed_at=t1,
+        )
+        self.assertEqual(ok_c, 0, ok_rec)
+        rec2.write_bytes((d_ok / "receipt.json").read_bytes())
+        old_rec2 = rec2.read_bytes()
+        out2, code2 = promote_lint_report(
+            s_new, act2, rec2, expected_run_id="hp-new", expected_exit_code=0, started_at=t0, completed_at=t1
+        )
+        self.assertEqual(code2, 1, out2)
+        self.assertEqual(out2["status"], UNKNOWN)
+        self.assertEqual(out2["reason"], "INCOMPLETE_PREVIOUS_PAIR")
+        self.assertFalse(out2["promoted"])
+        self.assertFalse(out2["previous_preserved"])
+        self.assertFalse(out2["previous_pair_complete"])
+        self.assertTrue(out2["files_unchanged"])
+        self.assertFalse(out2["rolled_back"])
+        self.assertEqual(rec2.read_bytes(), old_rec2)
+        self.assertFalse(act2.exists())
+        self.assertEqual(list(d2.glob(".tmp-*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

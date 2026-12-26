@@ -271,8 +271,7 @@ def _load_state(path: Path, expected_layout: str) -> dict:
 def _registered_project_names(root: Path, layout: str) -> list[str]:
     folder = _LAYOUT_FOLDERS[_normalize_layout(layout)]
     index = gap_check.read(root / "AI-INDEX.md")
-    project_re = re.compile(gap_check.PROJECT.format(folder=re.escape(folder)))
-    return list(dict.fromkeys(x.replace("%20", " ") for x in project_re.findall(index)))
+    return gap_check.parse_registered_projects(index, folder)
 
 
 def _write_temp_state(directory: Path, payload: dict) -> Path:

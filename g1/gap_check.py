@@ -90,6 +90,13 @@ def _validate_vault_layout(v: Path, canon_layout: str, expected_folder: str, ind
     found_key = found[0].casefold() if os.name == "nt" else found[0]
     require(found_key == exp_key, f"LAYOUT_MISMATCH: 请求布局 {canon_layout} 需要 {expected_folder}，但检测到 {found[0]}")
 
+
+def parse_registered_projects(index_text: str, expected_folder: str) -> list[str]:
+    """Single normalized non-fence Markdown link pass for layout validation and split project extraction."""
+    targets = {name.casefold() if os.name == "nt" else name: name for name in _ALL_PROJECT_ROOTS}
+    exp_key = expected_folder.casefold() if os.name == "nt" else expected_folder
+    names: list[str] = []
+    seen: set[str] = set()
     fence = ""
     for raw_line in index_text.splitlines():
         stripped = raw_line.strip()
@@ -115,10 +122,22 @@ def _validate_vault_layout(v: Path, canon_layout: str, expected_folder: str, ind
                 cleaned = cleaned[2:]
             if "/" not in cleaned:
                 continue
-            seg0 = cleaned.split("/", 1)[0]
+            raw_parts = cleaned.split("/")
+            parts = [seg for seg in raw_parts if seg != "."]
+            if not parts:
+                continue
+            seg0 = parts[0]
             seg0_key = seg0.casefold() if os.name == "nt" else seg0
             if seg0_key in targets and seg0_key != exp_key:
                 require(False, f"INDEX_LAYOUT_MISMATCH: AI-INDEX.md 指向非当前布局目录 {seg0}")
+            if seg0_key == exp_key:
+                if len(parts) == 3 and parts[2] == "README.md" and parts[1]:
+                    if parts[1] not in seen:
+                        seen.add(parts[1])
+                        names.append(parts[1])
+                elif parts[-1].casefold() == "readme.md":
+                    require(False, "INDEX_PROJECT_LINK_UNRECOGNIZED: AI-INDEX.md 包含无法可靠解析的项目入口链接")
+    return names
 
 
 def parse_iso_date(value: object) -> date:
@@ -367,8 +386,7 @@ def inspect(
     read(v / "AI-POLICY.md")
     index = read(v / "AI-INDEX.md")
     _validate_vault_layout(v, canon_layout, folder, index)
-    project = re.compile(PROJECT.format(folder=re.escape(folder)))
-    names = list(dict.fromkeys(x.replace("%20", " ") for x in project.findall(index)))
+    names = parse_registered_projects(index, folder)
     require(len(names) <= 64, "登记项目过多，定向范围待核")
     if init:
         require(previous is None, "已有基线，不重新初始化覆盖")
