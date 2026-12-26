@@ -1,0 +1,619 @@
+"""Comprehensive unit and integration tests for `ops/refactor.py` (V2-P2b, Contract 5)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from ops import FAIL, PASS, WARN  # noqa: E402
+from ops import refactor as rf_mod  # noqa: E402
+from ops.refactor import (  # noqa: E402
+    compute_plan_sha256,
+    map_legacy_rel_to_v2,
+    rewrite_markdown_links_for_move,
+    run_refactor_tree,
+)
+
+
+def _make_work_root() -> Path:
+    base = Path(os.environ.get("OPS_TEST_WORKDIR", str(REPO_ROOT / ".ops-test-work")))
+    base.mkdir(parents=True, exist_ok=True)
+    case_dir = base / ("rf-" + uuid.uuid4().hex[:12])
+    case_dir.mkdir()
+    return case_dir
+
+
+def _cleanup_work_root(case_dir: Path) -> None:
+    shutil.rmtree(case_dir, ignore_errors=True)
+    parent = case_dir.parent
+    try:
+        if parent.exists() and not any(parent.iterdir()):
+            parent.rmdir()
+    except OSError:
+        pass
+
+
+def _sha_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest().upper()
+
+
+def _snapshot_tree(root: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            out[p.relative_to(root).as_posix()] = _sha_file(p)
+    return out
+
+
+def _locks_pass() -> tuple[dict[str, object], int]:
+    return {
+        "schema": 1,
+        "status": PASS,
+        "reason": "NO_WATCHED_PROCESS_COUNTED",
+        "directory_lock_verified": False,
+        "manual_confirmation_required": True,
+        "counts": {"Obsidian.exe": 0, "syncthing.exe": 0, "codex.exe": 0},
+    }, 0
+
+
+def _locks_warn() -> tuple[dict[str, object], int]:
+    return {
+        "schema": 1,
+        "status": WARN,
+        "reason": "POTENTIAL_PROCESS_ACTIVE",
+        "directory_lock_verified": False,
+        "manual_confirmation_required": True,
+        "counts": {"Obsidian.exe": 1, "syncthing.exe": 0, "codex.exe": 0},
+    }, 0
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-X", "utf8", "-B", "-m", "ops", *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+class RefactorTreeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.work = _make_work_root()
+        self.addCleanup(_cleanup_work_root, self.work)
+        self.vault = self.work / "vault"
+        self.wdir = self.work / "mig-work"
+        self.bdir = self.work / "mig-backup"
+        self.wdir.mkdir()
+        self.bdir.mkdir()
+        shutil.copytree(REPO_ROOT / "vault", self.vault)
+        # Ensure hidden dir is preserved untouched and ignored.
+        obs = self.vault / ".obsidian"
+        obs.mkdir()
+        (obs / "app.json").write_text('{"keep": true}\n', encoding="utf-8")
+
+    def _add_frozen_and_spaced_projects(self) -> tuple[bytes, bytes]:
+        frozen_dir = self.vault / "projects" / "old-frozen"
+        frozen_dir.mkdir(parents=True)
+        frozen_bytes = b"# Frozen\nSECRET_FROZEN_SENTINEL_12345\n"
+        (frozen_dir / "README.md").write_bytes(frozen_bytes)
+
+        spaced_dir = self.vault / "projects" / "my space"
+        spaced_dir.mkdir(parents=True)
+        spaced_body = b"# Spaced\n\nSee [community](../community/README.md) and [hist](docs/spec-V1.0.md).\n"
+        (spaced_dir / "README.md").write_bytes(spaced_body)
+        (spaced_dir / "CURRENT.md").write_text(
+            "# Current\n\n- **现行依据**：[docs/spec-V1.0.md](docs/spec-V1.0.md)\n",
+            encoding="utf-8",
+        )
+        (spaced_dir / "DECISIONS.md").write_text("# Decisions\n\n- [old](docs/spec-V1.0.md)\n", encoding="utf-8")
+        docs_dir = spaced_dir / "docs"
+        docs_dir.mkdir()
+        hist_bytes = b"---\nversion: V1.0\n---\n# Old spec [idx](../../../AI-INDEX.md)\n"
+        (docs_dir / "spec-V1.0.md").write_bytes(hist_bytes)
+
+        idx = self.vault / "AI-INDEX.md"
+        idx.write_text(
+            idx.read_text(encoding="utf-8")
+            + "\n| 空格演示 | 拆分项目 | [README](projects/my%20space/README.md) | [CURRENT](projects/my%20space/CURRENT.md) | 测试 |\n"
+            + "\n## 冻结项目\n\n- [old-frozen](projects/old-frozen/README.md)\n",
+            encoding="utf-8",
+        )
+        return frozen_bytes, hist_bytes
+
+    def test_full_legacy_to_v2_lifecycle_verify_and_rollback(self) -> None:
+        frozen_bytes, hist_bytes = self._add_frozen_and_spaced_projects()
+        orig_snapshot = _snapshot_tree(self.vault)
+        user_orig = (self.vault / "personal" / "USER.md").read_bytes()
+
+        # 1) Unapproved dry-run MUST NOT read personal/ or frozen project bodies.
+        real_read = rf_mod._read_regular_single_bytes
+        read_rels: list[str] = []
+
+        def _spy_read(path: Path, **kw: object):
+            if path.is_relative_to(self.vault):
+                read_rels.append(path.relative_to(self.vault).as_posix())
+            return real_read(path, **kw)
+
+        with mock.patch.object(rf_mod, "_read_regular_single_bytes", side_effect=_spy_read):
+            dr_un, c_un = run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir), mode="dry-run")
+        self.assertEqual(c_un, 0, dr_un)
+        self.assertFalse(dr_un["apply_ready"])
+        self.assertEqual(dr_un["counts"]["restricted_unapproved"], 2)
+        self.assertFalse(any("USER.md" in r or "old-frozen" in r for r in read_rels), read_rels)
+        self.assertEqual(_snapshot_tree(self.vault), orig_snapshot)
+
+        # Apply with unapproved plan MUST fail closed.
+        plan_un = self.wdir / dr_un["plan_filename"]
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            ap_un, c_ap_un = run_refactor_tree(
+                str(self.vault),
+                str(self.wdir),
+                str(self.bdir),
+                mode="apply",
+                plan_path_str=str(plan_un),
+                expected_plan_sha256=dr_un["plan_sha256"],
+                confirm_single_writer=True,
+                confirm_sync_idle=True,
+                confirm_backup_verified=True,
+            )
+        self.assertEqual(c_ap_un, 1)
+        self.assertEqual(ap_un["reason"], "PLAN_NOT_READY")
+
+        # 2) Approved dry-run
+        dr, c_dr = run_refactor_tree(
+            str(self.vault),
+            str(self.wdir),
+            str(self.bdir),
+            mode="dry-run",
+            approve_restricted_move=True,
+        )
+        self.assertEqual(c_dr, 0, dr)
+        self.assertTrue(dr["apply_ready"], dr)
+        plan_path = self.wdir / dr["plan_filename"]
+        plan_sha = dr["plan_sha256"]
+        self.assertNotIn(str(self.vault), plan_path.read_text(encoding="utf-8"))
+        self.assertNotIn("SECRET_FROZEN_SENTINEL_12345", plan_path.read_text(encoding="utf-8"))
+
+        # 3) Missing confirmation / bad sha / active lock process all blocked
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            r_nc, c_nc = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+                confirm_single_writer=True, confirm_sync_idle=False, confirm_backup_verified=True,
+            )
+            self.assertEqual(c_nc, 1)
+            self.assertEqual(r_nc["reason"], "CONFIRMATIONS_REQUIRED")
+
+            r_bad, c_bad = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_path), expected_plan_sha256="0" * 64,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+            self.assertEqual(c_bad, 1)
+            self.assertEqual(r_bad["reason"], "PLAN_SHA256_MISMATCH")
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_warn()):
+            r_lk, c_lk = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+            self.assertEqual(c_lk, 1)
+            self.assertEqual(r_lk["reason"], "WATCHED_PROCESS_ACTIVE")
+            self.assertFalse(r_lk["lock_precheck"]["directory_lock_verified"])
+
+        self.assertEqual(_snapshot_tree(self.vault), orig_snapshot)
+
+        # 4) Batch 1 apply
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            ap1, c_ap1 = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_ap1, 0, ap1)
+        self.assertEqual(ap1["phase"], "APPLIED_RESIDUAL_OLD_ROOTS")
+        self.assertFalse(ap1["migration_complete"])
+
+        # Verbatim preservation checks
+        self.assertEqual((self.vault / ".obsidian" / "app.json").read_text(encoding="utf-8"), '{"keep": true}\n')
+        self.assertEqual((self.vault / "01-Profile-个人档案" / "USER.md").read_bytes(), user_orig)
+        self.assertEqual((self.vault / "02-Projects-项目" / "old-frozen" / "README.md").read_bytes(), frozen_bytes)
+        self.assertEqual((self.vault / "02-Projects-项目" / "my space" / "docs" / "spec-V1.0.md").read_bytes(), hist_bytes)
+        self.assertIn(
+            "02-Projects-项目/my%20space/README.md",
+            (self.vault / "AI-INDEX.md").read_text(encoding="utf-8"),
+        )
+
+        # 5) Transition verify -> WARN (not complete yet)
+        vf1, c_vf1 = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            mode="verify", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+            today_str="2026-12-26",
+        )
+        self.assertEqual(c_vf1, 0, vf1)
+        self.assertEqual(vf1["status"], WARN)
+        self.assertEqual(vf1["reason"], "RESIDUAL_OLD_ROOTS_PENDING_CLEANUP")
+        self.assertFalse(vf1["migration_complete"])
+
+        # 6) Batch 2 rejects non-empty legacy root
+        stray = self.vault / "inbox" / "stray.txt"
+        stray.write_text("do not delete", encoding="utf-8")
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_bad, c_rt_bad = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_rt_bad, 1)
+        self.assertEqual(rt_bad["reason"], "LEGACY_ROOT_NOT_EMPTY")
+        self.assertTrue(stray.exists())
+        stray.unlink()
+
+        # Clean batch 2 retires empty legacy roots
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            rt_ok, c_rt_ok = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+        self.assertEqual(c_rt_ok, 0, rt_ok)
+        self.assertEqual(rt_ok["phase"], "APPLIED_COMPLETE")
+        self.assertTrue(rt_ok["migration_complete"])
+
+        # 7) Final verify runs P3 ops lint and reports VERIFIED_COMPLETE
+        vf2, c_vf2 = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            mode="verify", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+            today_str="2026-12-26",
+        )
+        self.assertEqual(c_vf2, 0, vf2)
+        self.assertEqual(vf2["status"], PASS)
+        self.assertEqual(vf2["reason"], "VERIFIED_COMPLETE")
+        self.assertTrue(vf2["migration_complete"])
+        self.assertEqual(vf2["lint"]["status"], PASS)
+
+        # 8) Full rollback restores exact original bytes
+        rb, c_rb = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            mode="rollback", plan_path_str=str(plan_path), expected_plan_sha256=plan_sha,
+        )
+        self.assertEqual(c_rb, 0, rb)
+        self.assertEqual(rb["reason"], "ROLLED_BACK")
+        self.assertEqual(_snapshot_tree(self.vault), orig_snapshot)
+
+    def test_classic_to_v2_migrate_verify_and_rollback(self) -> None:
+        cv = self.work / "classic-vault"
+        pdir = cv / "10-项目" / "demo"
+        pdir.mkdir(parents=True)
+        (cv / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+        (cv / "AI-POLICY.md").write_text("# Policy\n", encoding="utf-8")
+        (cv / "AI-INDEX.md").write_text("[demo](10-项目/demo/README.md)\n", encoding="utf-8")
+        (pdir / "README.md").write_text("[CURRENT](CURRENT.md)\n", encoding="utf-8")
+        (pdir / "CURRENT.md").write_text("- **现行依据**：[spec-V1.0.md](spec-V1.0.md)\n", encoding="utf-8")
+        (pdir / "DECISIONS.md").write_text("# Decisions\n", encoding="utf-8")
+        (pdir / "spec-V1.0.md").write_text("---\nversion: V1.0\n---\nbody\n", encoding="utf-8")
+        orig = _snapshot_tree(cv)
+
+        dr, c_dr = run_refactor_tree(str(cv), str(self.wdir), str(self.bdir), mode="dry-run")
+        self.assertEqual(c_dr, 0, dr)
+        self.assertEqual(dr["source_layout"], "classic")
+        self.assertTrue(dr["apply_ready"], dr)
+        plan_path = self.wdir / dr["plan_filename"]
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            ap1, c1 = run_refactor_tree(
+                str(cv), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_path), expected_plan_sha256=dr["plan_sha256"],
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+            self.assertEqual(c1, 0, ap1)
+            ap2, c2 = run_refactor_tree(
+                str(cv), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_path), expected_plan_sha256=dr["plan_sha256"],
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                retire_empty_legacy_roots=True,
+            )
+            self.assertEqual(c2, 0, ap2)
+
+        vf, cvf = run_refactor_tree(
+            str(cv), str(self.wdir), str(self.bdir),
+            mode="verify", plan_path_str=str(plan_path), expected_plan_sha256=dr["plan_sha256"],
+            today_str="2026-12-26",
+        )
+        # classic never guesses or invents USER.md, so post-migration V2 lint honestly warns USER_FILE_MISSING
+        self.assertEqual(cvf, 0, vf)
+        self.assertEqual(vf["status"], WARN)
+        self.assertEqual(vf["reason"], "POST_MIGRATION_LINT_WARN")
+        self.assertFalse(vf["migration_complete"])
+        self.assertEqual(vf["lint"]["status"], WARN)
+        self.assertFalse((cv / "10-项目").exists())
+        self.assertFalse((cv / "01-Profile-个人档案" / "USER.md").exists())
+
+        rb, crb = run_refactor_tree(
+            str(cv), str(self.wdir), str(self.bdir),
+            mode="rollback", plan_path_str=str(plan_path), expected_plan_sha256=dr["plan_sha256"],
+        )
+        self.assertEqual(crb, 0, rb)
+        self.assertEqual(_snapshot_tree(cv), orig)
+
+    def test_isolation_security_and_layout_rejections(self) -> None:
+        # UNC zero lstat
+        for bad in (r"\\192.0.2.1\share\x", "//192.0.2.1/share/x"):
+            with mock.patch("os.lstat", side_effect=AssertionError("lstat must not run for UNC")) as m_ls:
+                r, c = run_refactor_tree(bad, str(self.wdir), str(self.bdir))
+                self.assertEqual(c, 1)
+                self.assertEqual(r["reason"], "UNC_PATH_REJECTED")
+                self.assertEqual(m_ls.call_count, 0)
+
+        # Overlapping work/backup/vault
+        inside_w = self.vault / "w"
+        inside_w.mkdir()
+        self.assertEqual(run_refactor_tree(str(self.vault), str(inside_w), str(self.bdir))[0]["reason"], "WORK_DIR_OVERLAPS_VAULT")
+        self.assertEqual(run_refactor_tree(str(self.vault), str(self.wdir), str(inside_w))[0]["reason"], "BACKUP_DIR_OVERLAPS_VAULT")
+        self.assertEqual(run_refactor_tree(str(self.vault), str(self.wdir), str(self.wdir))[0]["reason"], "WORK_AND_BACKUP_OVERLAP")
+        inside_w.rmdir()
+
+        # Plan outside work-dir rejected
+        out_plan = self.bdir / "outside-plan.json"
+        self.assertEqual(
+            run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir), plan_path_str=str(out_plan))[0]["reason"],
+            "PLAN_PATH_OUTSIDE_WORK_DIR",
+        )
+
+        # CWD inside vault rejected
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.vault)
+            self.assertEqual(run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir))[0]["reason"], "TOOL_OR_CWD_INSIDE_VAULT")
+        finally:
+            os.chdir(old_cwd)
+
+        # Mixed dual roots rejected
+        (self.vault / "02-Projects-项目").mkdir()
+        self.assertEqual(run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir))[0]["reason"], "MIXED_LAYOUT_ROOTS")
+        (self.vault / "02-Projects-项目").rmdir()
+
+        # Hardlink detected in dry-run (apply_ready=False)
+        hl_target = self.vault / "inbox" / "hl-orig.md"
+        hl_link = self.vault / "inbox" / "hl-copy.md"
+        hl_target.write_text("hl", encoding="utf-8")
+        try:
+            os.link(hl_target, hl_link)
+            dr_hl, c_hl = run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir), approve_restricted_move=True)
+            self.assertEqual(c_hl, 0)
+            self.assertFalse(dr_hl["apply_ready"])
+            self.assertTrue(any(cf["code"] == "HARDLINK_DETECTED" for cf in dr_hl["conflicts"]))
+        finally:
+            if hl_link.exists():
+                hl_link.unlink()
+            hl_target.unlink()
+
+        # Real Windows junction inside vault rejected
+        if os.name == "nt":
+            ext_dir = self.work / "ext-junc-target"
+            ext_dir.mkdir()
+            junc = self.vault / "projects" / "bad-junc"
+            mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(ext_dir)], capture_output=True, text=True)
+            if mk.returncode == 0:
+                try:
+                    dr_j, c_j = run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir), approve_restricted_move=True)
+                    self.assertEqual(c_j, 0)
+                    self.assertFalse(dr_j["apply_ready"])
+                    self.assertTrue(any(cf["code"] == "UNSAFE_LINK_DETECTED" for cf in dr_j["conflicts"]))
+                finally:
+                    subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True)
+
+    def test_collisions_long_path_drift_interruption_and_conflict_freeze(self) -> None:
+        # 1) Long path conflict
+        dr_lp, _ = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            approve_restricted_move=True, max_path_len=20,
+        )
+        self.assertFalse(dr_lp["apply_ready"])
+        self.assertTrue(any(cf["code"] == "PATH_TOO_LONG" for cf in dr_lp["conflicts"]))
+
+        # 2) Case collision & destination already exists detection
+        dr_cc, _ = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            approve_restricted_move=True,
+        )
+        self.assertTrue(dr_cc["apply_ready"])
+        with mock.patch.object(
+            rf_mod,
+            "map_legacy_rel_to_v2",
+            side_effect=lambda rel, lay: "03-Inbox-收件箱/Pending-待确认/dup.md" if rel.startswith("inbox/") else map_legacy_rel_to_v2(rel, lay),
+        ):
+            dr_dup, _ = run_refactor_tree(str(self.vault), str(self.wdir), str(self.bdir), approve_restricted_move=True)
+            self.assertFalse(dr_dup["apply_ready"])
+            self.assertTrue(any(cf["code"] == "DESTINATION_CASE_COLLISION" for cf in dr_dup["conflicts"]))
+
+        # 3) Plan drift blocks apply with zero mutation
+        plan_p = self.wdir / dr_cc["plan_filename"]
+        (self.vault / "inbox" / "late-note.md").write_text("drift", encoding="utf-8")
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            r_drf, c_drf = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=dr_cc["plan_sha256"],
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_drf, 1)
+        self.assertEqual(r_drf["reason"], "PLAN_DRIFT_DETECTED")
+        (self.vault / "inbox" / "late-note.md").unlink()
+
+        # 4) Simulated mid-move crash -> reject repeat apply -> verify detects -> rollback restores
+        orig = _snapshot_tree(self.vault)
+        hits = {"n": 0}
+
+        def _crash_after_two(stage: str, _rel: str) -> None:
+            if stage == "move":
+                hits["n"] += 1
+                if hits["n"] == 2:
+                    raise RuntimeError("simulated power loss")
+
+        rf_mod._after_action_hook = _crash_after_two
+        try:
+            with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+                with self.assertRaisesRegex(RuntimeError, "simulated power loss"):
+                    run_refactor_tree(
+                        str(self.vault), str(self.wdir), str(self.bdir),
+                        mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=dr_cc["plan_sha256"],
+                        confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                    )
+        finally:
+            rf_mod._after_action_hook = None
+
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            r_rep, c_rep = run_refactor_tree(
+                str(self.vault), str(self.wdir), str(self.bdir),
+                mode="apply", plan_path_str=str(plan_p), expected_plan_sha256=dr_cc["plan_sha256"],
+                confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+            )
+        self.assertEqual(c_rep, 1)
+        self.assertEqual(r_rep["reason"], "JOURNAL_ALREADY_EXISTS_INSPECT_OR_ROLLBACK")
+
+        r_vi, c_vi = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            mode="verify", plan_path_str=str(plan_p), expected_plan_sha256=dr_cc["plan_sha256"],
+        )
+        self.assertEqual(c_vi, 1)
+        self.assertEqual(r_vi["reason"], "INTERRUPTED_OR_UNKNOWN_STATE")
+
+        r_rbi, c_rbi = run_refactor_tree(
+            str(self.vault), str(self.wdir), str(self.bdir),
+            mode="rollback", plan_path_str=str(plan_p), expected_plan_sha256=dr_cc["plan_sha256"],
+        )
+        self.assertEqual(c_rbi, 0, r_rbi)
+        self.assertEqual(_snapshot_tree(self.vault), orig)
+
+        # 5) Fresh migration + third-party edit & old-path occupation -> rollback freezes conflicts
+        wdir2 = self.work / "w2"
+        bdir2 = self.work / "b2"
+        wdir2.mkdir()
+        bdir2.mkdir()
+        dr2, _ = run_refactor_tree(str(self.vault), str(wdir2), str(bdir2), approve_restricted_move=True)
+        plan2 = wdir2 / dr2["plan_filename"]
+        with mock.patch.object(rf_mod, "run_check_locks", return_value=_locks_pass()):
+            self.assertEqual(
+                run_refactor_tree(
+                    str(self.vault), str(wdir2), str(bdir2),
+                    mode="apply", plan_path_str=str(plan2), expected_plan_sha256=dr2["plan_sha256"],
+                    confirm_single_writer=True, confirm_sync_idle=True, confirm_backup_verified=True,
+                )[1],
+                0,
+            )
+        new_rp = self.vault / "02-Projects-项目" / "reading-plan.md"
+        old_rp = self.vault / "projects" / "reading-plan.md"
+        new_rp.write_text("THIRD_PARTY_EDIT\n", encoding="utf-8")
+        old_rp.write_text("OCCUPIED_BY_OTHER\n", encoding="utf-8")
+
+        r_cf, c_cf = run_refactor_tree(
+            str(self.vault), str(wdir2), str(bdir2),
+            mode="rollback", plan_path_str=str(plan2), expected_plan_sha256=dr2["plan_sha256"],
+        )
+        self.assertEqual(c_cf, 1)
+        self.assertEqual(r_cf["reason"], "ROLLBACK_CONFLICTS_FROZEN")
+        self.assertEqual(new_rp.read_text(encoding="utf-8"), "THIRD_PARTY_EDIT\n")
+        self.assertEqual(old_rp.read_text(encoding="utf-8"), "OCCUPIED_BY_OTHER\n")
+
+    def test_cli_init_v2_and_refactor_tree_mutex(self) -> None:
+        # Run CLI init from an isolated sibling package copy so target is strictly outside package root.
+        pkg_cli = self.work / "pkg-cli"
+        pkg_cli.mkdir()
+        shutil.copy2(REPO_ROOT / "SKILLS-INDEX.md", pkg_cli / "SKILLS-INDEX.md")
+        shutil.copytree(REPO_ROOT / "ops", pkg_cli / "ops", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        shutil.copytree(REPO_ROOT / "offline", pkg_cli / "offline", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REPO_ROOT / "vault", pkg_cli / "vault")
+        shutil.copytree(REPO_ROOT / "skills", pkg_cli / "skills")
+        init_dir = self.work / "cli-init-v2"
+        init_dir.mkdir()
+        cp_i = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", "-m", "ops", "init", "--target", str(init_dir), "--layout", "v2"],
+            cwd=str(pkg_cli),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(cp_i.returncode, 0, cp_i.stderr or cp_i.stdout)
+        pi = json.loads(cp_i.stdout)
+        self.assertEqual(pi["layout"], "v2")
+        self.assertEqual(pi["counts"], {"files_created": 27, "verified": 27})
+
+        # Invalid --layout classic rejected at CLI argument boundary with exit code 2
+        cp_cls = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", "-m", "ops", "init", "--target", str(init_dir), "--layout", "classic"],
+            cwd=str(pkg_cli),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(cp_cls.returncode, 2)
+
+        # Mutually exclusive mode flags rejected with exit code 2
+        cp_mx = _run_cli(
+            "refactor-tree", "--root", str(self.vault), "--work-dir", str(self.wdir), "--target-backup", str(self.bdir),
+            "--dry-run", "--apply",
+        )
+        self.assertEqual(cp_mx.returncode, 2)
+
+        # --retire-empty-legacy-roots without --apply rejected with exit code 2
+        cp_rt = _run_cli(
+            "refactor-tree", "--root", str(self.vault), "--work-dir", str(self.wdir), "--target-backup", str(self.bdir),
+            "--verify", "--retire-empty-legacy-roots",
+        )
+        self.assertEqual(cp_rt.returncode, 2)
+
+        # Default dry-run via CLI succeeds
+        cp_dr = _run_cli(
+            "refactor-tree", "--root", str(self.vault), "--work-dir", str(self.wdir), "--target-backup", str(self.bdir),
+            "--approve-restricted-move",
+        )
+        self.assertEqual(cp_dr.returncode, 0, cp_dr.stderr or cp_dr.stdout)
+        p_dr = json.loads(cp_dr.stdout)
+        self.assertEqual(p_dr["mode"], "dry-run")
+        self.assertTrue(p_dr["apply_ready"])
+
+    def test_link_rewriter_preserves_fences_code_and_external_links(self) -> None:
+        src = (
+            "[ext](https://example.com/a)\n"
+            "[up](../docs/workflow.md)\n"
+            "`[inline-code](projects/a.md)`\n"
+            "```\n[fenced](projects/a.md)\n```\n"
+            "[spaced](projects/my%20doc.md#sec \"Title\")\n"
+        )
+        out, count = rewrite_markdown_links_for_move(
+            src,
+            "AI-INDEX.md",
+            "AI-INDEX.md",
+            {"projects/my doc.md": "02-Projects-项目/my doc.md", "projects/a.md": "02-Projects-项目/a.md"},
+        )
+        self.assertEqual(count, 1)
+        self.assertIn("[ext](https://example.com/a)", out)
+        self.assertIn("[up](../docs/workflow.md)", out)
+        self.assertIn("`[inline-code](projects/a.md)`", out)
+        self.assertIn("```\n[fenced](projects/a.md)\n```", out)
+        self.assertIn('[spaced](02-Projects-项目/my%20doc.md#sec "Title")', out)
+        # Ensure compute_plan_sha256 ignores plan_sha256 field
+        sample = {"a": 1, "b": "x"}
+        s1 = compute_plan_sha256(sample)
+        s2 = compute_plan_sha256({**sample, "plan_sha256": "F" * 64})
+        self.assertEqual(s1, s2)
+
+
+if __name__ == "__main__":
+    unittest.main()

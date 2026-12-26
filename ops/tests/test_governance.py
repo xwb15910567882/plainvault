@@ -425,6 +425,83 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(c_ov2, 1)
         self.assertEqual(p_ov2["reason"], "UNSAFE_TARGET_DIR")
 
+    def test_init_v2_layout_verifies_lint_skills_user_g1_and_rejects_classic(self) -> None:
+        from datetime import date
+
+        from g1 import gap_check
+        from ops.lint import run_lint
+        from ops.profile import run_read_user
+
+        pkg_src = self.work / "pkg-v2-src"
+        pkg_src.mkdir()
+        shutil.copy2(REPO_ROOT / "SKILLS-INDEX.md", pkg_src / "SKILLS-INDEX.md")
+        shutil.copytree(REPO_ROOT / "vault", pkg_src / "vault")
+        shutil.copytree(REPO_ROOT / "skills", pkg_src / "skills")
+        # Inject non-manifest extra file and hidden config dir that MUST NOT be copied.
+        (pkg_src / "vault" / "personal" / "extra.md").write_text("private extra", encoding="utf-8")
+        obs = pkg_src / "vault" / ".obsidian"
+        obs.mkdir()
+        (obs / "app.json").write_text('{"local": true}', encoding="utf-8")
+
+        # classic MUST be rejected without writing anything
+        classic_dir = self.work / "init-classic-target"
+        classic_dir.mkdir()
+        p_cls, c_cls = run_init(str(classic_dir), layout="classic", package_root=pkg_src)
+        self.assertEqual(c_cls, 1)
+        self.assertEqual(p_cls["reason"], "UNSUPPORTED_INIT_LAYOUT")
+        self.assertEqual(p_cls["counts"], {"files_created": 0, "verified": 0})
+        self.assertEqual(list(classic_dir.iterdir()), [])
+
+        # v2 initializes cleanly with exact 27 files and all 5 V2 top-level roots
+        target = self.work / "init-v2-target"
+        target.mkdir()
+        p_v2, c_v2 = run_init(str(target), layout="v2", package_root=pkg_src)
+        self.assertEqual(c_v2, 0, p_v2)
+        self.assertEqual(p_v2["status"], PASS)
+        self.assertEqual(p_v2["layout"], "v2")
+        self.assertEqual(p_v2["counts"], {"files_created": 27, "verified": 27})
+        self.assertEqual(p_v2["partial_state"], "NONE")
+
+        v_root = target / "vault"
+        for root_name in (
+            "01-Profile-个人档案",
+            "02-Projects-项目",
+            "03-Inbox-收件箱",
+            "04-Archive-归档",
+            "05-System-系统",
+        ):
+            self.assertTrue((v_root / root_name).is_dir(), root_name)
+        self.assertFalse((v_root / "01-Profile-个人档案" / "extra.md").exists())
+        self.assertFalse((v_root / ".obsidian").exists())
+        self.assertTrue((v_root / "03-Inbox-收件箱" / "收集箱" / "README.md").is_file())
+        self.assertTrue((v_root / "03-Inbox-收件箱" / "Pending-待确认" / "triage-demo.md").is_file())
+        self.assertIn(
+            "vault/01-Profile-个人档案/USER.md",
+            (v_root / "05-System-系统" / "Templates-模板" / "personal-change.md").read_text(encoding="utf-8"),
+        )
+
+        # Cross-module checks on initialized V2 target
+        sk_res, sk_code = run_check_skills(str(target))
+        self.assertEqual(sk_code, 0, sk_res)
+        self.assertEqual(sk_res["status"], PASS)
+        self.assertEqual(sk_res["counts"]["verified"], 2)
+
+        ru_res, ru_code = run_read_user(str(v_root), requested_layout="v2")
+        self.assertEqual(ru_code, 0, ru_res)
+        self.assertEqual(ru_res["status"], PASS)
+        self.assertEqual(len(ru_res["l1_map"]), 3)
+
+        lint_res, lint_code = run_lint(str(v_root), requested_layout="v2", gate=True, today_str="2026-12-26")
+        self.assertEqual(lint_code, 0, lint_res)
+        self.assertTrue(lint_res["gate_passed"], lint_res)
+        self.assertEqual(lint_res["warn_count"], 0, lint_res)
+        self.assertEqual(lint_res["fail_count"], 0, lint_res)
+        self.assertEqual(lint_res["unknown_count"], 0, lint_res)
+
+        g1_res = gap_check.inspect(v_root, None, today=date(2026, 12, 26), init=True, layout="v2")
+        self.assertEqual(g1_res["status"], "BASELINE")
+        self.assertEqual(g1_res["next_state"]["known"], ["community"])
+
     def test_unc_and_windows_path_forms_zero_io(self) -> None:
         unc_variants = (
             r"\\192.0.2.1\share\x",

@@ -17,6 +17,7 @@ from .lint import run_lint
 from .locks import run_check_locks
 from .profile import run_read_user
 from .reader import MAX_OUTPUT_BYTES, MAX_SEARCH_HITS, MAX_SNIPPET_CHARS, run_outline, run_read_section, run_search
+from .refactor import run_refactor_tree
 from .restore import run_verify_restore
 from .safe_io import run_safe_write
 
@@ -104,6 +105,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     ini = sub.add_parser("init", help="Initialize an empty target directory with starter allowlist")
     ini.add_argument("--target", required=True, help="Explicit existing empty target directory")
+    ini.add_argument("--layout", choices=("legacy", "v2"), default="legacy", help="Starter vault layout (default: legacy)")
+
+    rf = sub.add_parser("refactor-tree", help="Supervised legacy-to-V2 vault migration (default: dry-run)")
+    rf.add_argument("--root", required=True, help="Explicit vault root directory")
+    rf.add_argument("--work-dir", required=True, help="External work directory for plan and journal")
+    rf.add_argument("--target-backup", required=True, help="External backup directory (must not overlap work-dir or vault)")
+    rf_mode = rf.add_mutually_exclusive_group()
+    rf_mode.add_argument("--dry-run", action="store_true", help="Read-only precheck and plan generation (default)")
+    rf_mode.add_argument("--apply", action="store_true", help="Execute approved migration batch")
+    rf_mode.add_argument("--verify", action="store_true", help="Verify migration state, hashes, and post-migration lint")
+    rf_mode.add_argument("--rollback", action="store_true", help="Reverse verified batch actions without overwriting conflicts")
+    rf.add_argument("--plan", help="Explicit plan JSON file inside --work-dir")
+    rf.add_argument("--expected-plan-sha256", help="Approved 64-hex SHA-256 of the plan file")
+    rf.add_argument("--approve-restricted-move", action="store_true", help="Explicitly authorize verbatim byte-hash move of private/frozen/restricted files")
+    rf.add_argument("--confirm-single-writer", action="store_true", help="Manual confirmation of single writer")
+    rf.add_argument("--confirm-sync-idle", action="store_true", help="Manual confirmation that external sync is idle")
+    rf.add_argument("--confirm-backup-verified", action="store_true", help="Manual confirmation that independent backup is verified")
+    rf.add_argument("--retire-empty-legacy-roots", action="store_true", help="Batch-2 only (--apply): retire strictly empty legacy roots")
+    rf.add_argument("--today", help="Optional explicit YYYY-MM-DD date for verify lint")
 
     sw = sub.add_parser("safe-write", help="Controlled atomic overwrite of an existing non-restricted vault file")
     sw.add_argument("--root", required=True, help="Explicit vault root directory")
@@ -256,7 +276,39 @@ def main(argv: list[str] | None = None) -> int:
         return code
 
     if args.command == "init":
-        payload, code = run_init(args.target)
+        payload, code = run_init(args.target, layout=args.layout)
+        _emit(payload)
+        return code
+
+    if args.command == "refactor-tree":
+        if args.apply:
+            mode = "apply"
+        elif args.verify:
+            mode = "verify"
+        elif args.rollback:
+            mode = "rollback"
+        else:
+            mode = "dry-run"
+        if args.retire_empty_legacy_roots and mode != "apply":
+            return _emit_arg_error("RETIRE_REQUIRES_APPLY")
+        if args.expected_plan_sha256 is not None and not _REV64_RE.fullmatch(args.expected_plan_sha256.strip().upper()):
+            return _emit_arg_error("INVALID_EXPECTED_PLAN_SHA256")
+        if mode != "dry-run" and (not args.plan or args.expected_plan_sha256 is None):
+            return _emit_arg_error("PLAN_AND_SHA256_REQUIRED")
+        payload, code = run_refactor_tree(
+            args.root,
+            args.work_dir,
+            args.target_backup,
+            mode=mode,
+            plan_path_str=args.plan,
+            expected_plan_sha256=args.expected_plan_sha256,
+            approve_restricted_move=args.approve_restricted_move,
+            confirm_single_writer=args.confirm_single_writer,
+            confirm_sync_idle=args.confirm_sync_idle,
+            confirm_backup_verified=args.confirm_backup_verified,
+            retire_empty_legacy_roots=args.retire_empty_legacy_roots,
+            today_str=args.today,
+        )
         _emit(payload)
         return code
 

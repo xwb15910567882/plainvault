@@ -29,6 +29,13 @@ from . import (
     validate_safe_file,
 )
 from .brief import _has_private_path_in_body
+from .layout import LAYOUT_LEGACY, LAYOUT_V2
+from .refactor import (
+    V2_INIT_EXTRA_DIRS,
+    _is_history_verbatim,
+    map_legacy_rel_to_v2,
+    rewrite_markdown_links_for_move,
+)
 
 _MAX_READ_BYTES = 2 * 1024 * 1024
 _SHA64_RE = re.compile(r"^[0-9A-Fa-f]{64}$")
@@ -579,8 +586,12 @@ def run_check_skills(root_str: str) -> tuple[dict, int]:
     }, exit_code_for(status)
 
 
-def _load_init_manifest(package_root: Path) -> tuple[list[tuple[Path, bytes, str]], str | None]:
-    loaded: list[tuple[Path, bytes, str]] = []
+def _load_init_manifest(
+    package_root: Path,
+    *,
+    canon_layout: str = LAYOUT_LEGACY,
+) -> tuple[list[tuple[Path, bytes, str]], str | None]:
+    raw_items: list[tuple[str, bytes]] = []
     for rel_str in _INIT_MANIFEST:
         rel_path = Path(*rel_str.split("/"))
         src = package_root / rel_path
@@ -594,12 +605,79 @@ def _load_init_manifest(package_root: Path) -> tuple[list[tuple[Path, bytes, str
             return [], err
         if err is not None or data is None:
             return [], "SOURCE_TEMPLATE_UNREADABLE"
-        loaded.append((rel_path, data, _sha256_bytes(data)))
+        raw_items.append((rel_str, data))
+
+    if canon_layout != LAYOUT_V2:
+        return [
+            (Path(*rel_str.split("/")), data, _sha256_bytes(data))
+            for rel_str, data in raw_items
+        ], None
+
+    move_map_folded: dict[str, str] = {}
+    for rel_str, _data in raw_items:
+        if rel_str.startswith("vault/"):
+            old_vrel = rel_str[len("vault/"):]
+            move_map_folded[old_vrel.casefold()] = map_legacy_rel_to_v2(old_vrel, LAYOUT_LEGACY)
+
+    _v2_rewrite_entries = frozenset({
+        "agents.md",
+        "ai-policy.md",
+        "ai-index.md",
+        "claude.md",
+        "copy_to_your_agent.md",
+        "inbox/readme.md",
+        "projects/community/readme.md",
+        "projects/community/current.md",
+        "projects/reading-plan.md",
+    })
+    loaded: list[tuple[Path, bytes, str]] = []
+    for rel_str, data in raw_items:
+        if not rel_str.startswith("vault/"):
+            loaded.append((Path(*rel_str.split("/")), data, _sha256_bytes(data)))
+            continue
+        old_vrel = rel_str[len("vault/"):]
+        new_vrel = move_map_folded[old_vrel.casefold()]
+        out_bytes = data
+        old_cf = old_vrel.casefold()
+        should_rewrite = (
+            not _is_history_verbatim(old_vrel)
+            and (
+                old_cf in _v2_rewrite_entries
+                or (old_cf.startswith("templates/") and old_cf.endswith(".md"))
+            )
+        )
+        if should_rewrite:
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                return [], "SOURCE_TEMPLATE_UNREADABLE"
+            has_bom = data.startswith(b"\xef\xbb\xbf")
+            new_text, _count = rewrite_markdown_links_for_move(text, old_vrel, new_vrel, move_map_folded)
+            if old_cf == "templates/personal-change.md":
+                new_text = new_text.replace("vault/personal/USER.md", "vault/01-Profile-个人档案/USER.md")
+            out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + new_text.encode("utf-8")
+        dst_rel = f"vault/{new_vrel}"
+        loaded.append((Path(*dst_rel.split("/")), out_bytes, _sha256_bytes(out_bytes)))
     return loaded, None
 
 
-def run_init(target_str: str, *, package_root: Path | None = None) -> tuple[dict, int]:
+def run_init(
+    target_str: str,
+    *,
+    layout: str = "legacy",
+    package_root: Path | None = None,
+) -> tuple[dict, int]:
     """Initialize a fresh empty directory with the explicit per-file starter manifest."""
+    if not isinstance(layout, str):
+        return _fail("UNSUPPORTED_INIT_LAYOUT", counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
+    norm_lay = layout.strip().casefold()
+    if norm_lay in ("legacy", LAYOUT_LEGACY):
+        canon_layout = LAYOUT_LEGACY
+    elif norm_lay == LAYOUT_V2:
+        canon_layout = LAYOUT_V2
+    else:
+        return _fail("UNSUPPORTED_INIT_LAYOUT", counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
+
     lex_err = _preflight_paths([target_str])
     if lex_err is not None:
         return _fail(lex_err, counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
@@ -623,7 +701,7 @@ def run_init(target_str: str, *, package_root: Path | None = None) -> tuple[dict
     except OSError:
         return {"schema": 1, "status": UNKNOWN, "reason": "UNREADABLE_DIR", "counts": {"files_created": 0, "verified": 0}, "partial_state": "CLEAN"}, exit_code_for(UNKNOWN)
 
-    manifest_items, collect_err = _load_init_manifest(pkg_root)
+    manifest_items, collect_err = _load_init_manifest(pkg_root, canon_layout=canon_layout)
     if collect_err is not None:
         return _fail(collect_err, counts={"files_created": 0, "verified": 0}, partial_state="CLEAN")
 
@@ -648,6 +726,9 @@ def run_init(target_str: str, *, package_root: Path | None = None) -> tuple[dict
                     note=partial_note,
                 )
             verified += 1
+        if canon_layout == LAYOUT_V2:
+            for extra_dir in V2_INIT_EXTRA_DIRS:
+                (target / "vault").joinpath(*extra_dir.split("/")).mkdir(parents=True, exist_ok=True)
     except FileExistsError:
         return _fail(
             "TARGET_NOT_EMPTY",
@@ -667,6 +748,7 @@ def run_init(target_str: str, *, package_root: Path | None = None) -> tuple[dict
         "schema": 1,
         "status": PASS,
         "reason": "INITIALIZED",
+        "layout": canon_layout,
         "counts": {"files_created": created, "verified": verified},
         "partial_state": "NONE",
     }, exit_code_for(PASS)
