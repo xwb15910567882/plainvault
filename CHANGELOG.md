@@ -4,6 +4,19 @@
 
 ---
 
+## [v1.3.2] - 2026-12-26
+
+本次为新手体验和国际用户入口改进（不修改 v1.3.1 核心代码、正式示例资料和规则）。
+
+- 新增中文与英文快速试用、两种语言的离线交互演示、英文项目简介与贡献指南，以虚构项目解释跨助手接续、个人偏好共享、版本核对和审批边界。
+- 补齐跨助手接续、个人档案按需共享、离线候选整理三份可复现演练，并新增双语反馈模板，普通使用者也可直接报告卡点。不收集真实隐私资料。
+- [实操演示视频](https://github.com/xwb15910567882/plainvault/releases/download/v1.3.2/PlainVault-demo-bilingual.mp4)采用实际浏览器点击、真实公开示例原件核对和实际 CLI 输出的动态回放（英文旁白及中英双语字幕），不是实际三端客户端录像。
+- 不需要 AI、Python 或 Obsidian 即可阅读第一套虚构试用示例；可选工具另有依赖。实际国内外真人首次试用、真实客户端版本、完整软件本地化仍待验证，原版本可继续使用。
+
+**English summary:** Bilingual onboarding, an English project overview, an interactive walkthrough, a subtitled practical demo and bilingual feedback templates. Core tools and sample records remain unchanged from v1.3.1. This is not full software localization or real-client compatibility validation.
+
+---
+
 ## [v1.3.1] - 2026-12-26
 
 本轮针对已公开 v1.3.0 的上手路径、文案和代码审查发现的问题做兼容修补。以下为正式修复范围，以代码、合成回归和独立复核结果为准；建议旧版用户升级至 v1.3.1，旧标签与下载包仍保留。

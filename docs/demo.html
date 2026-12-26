@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>换个 AI，也能接着做｜本心库 3 分钟演示</title>
+<style>
+:root{color-scheme:light;--ink:#172d29;--sub:#435651;--green:#145c50;--paper:#f4f7f4;--card:#fff;--line:#bacbc3;--soft:#eaf4ee;--warm:#f9f0db;--warm-ink:#493915}
+*{box-sizing:border-box}
+html{scroll-padding-top:1rem;font-size:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:1.2rem;line-height:1.65;overflow-wrap:anywhere}
+a{color:var(--green);text-decoration:underline;text-underline-offset:.2em;text-decoration-thickness:.09em}
+a:hover{text-decoration-thickness:.17em}
+a:focus-visible,summary:focus-visible{outline:3px solid #145c50;outline-offset:4px;border-radius:5px}
+.skip{position:absolute;left:.6rem;top:.6rem;background:var(--card);padding:.5rem;transform:translateY(-200%)}
+.skip:focus{transform:none;z-index:2}
+.wrap{width:min(100% - 2rem,58rem);margin-inline:auto}
+header{background:#173f36;color:#fff;padding:3rem 0 2.1rem}
+header p{max-width:38rem;margin:.6rem 0 1.1rem}
+header a{color:#fff}
+header a:focus-visible{outline-color:#fff}
+.eyebrow{font-size:.9rem;font-weight:750;letter-spacing:.04em;text-transform:uppercase}
+h1,h2,h3,p{margin-block-start:0}
+h1{font-size:clamp(2rem,5vw,3.2rem);line-height:1.2;margin-block-end:.9rem;max-width:17em;letter-spacing:-.035em}
+h2{font-size:clamp(1.45rem,3.2vw,2rem);line-height:1.3;margin:.2rem 0 1rem}
+h3{font-size:1.18rem;line-height:1.4;margin:0 0 .5rem}
+.badge{display:inline-block;font-size:.87rem;line-height:1.5;padding:.2rem .65rem;border-radius:99rem;font-weight:700;background:var(--soft);color:var(--green)}
+header .badge{color:#173f36;background:#d9f0e2}
+.primary,.next{display:inline-flex;align-items:center;gap:.5rem;min-height:44px;border-radius:.6rem;padding:.55rem 1rem;font-weight:700;text-decoration:none}
+.primary{background:#fff;color:#173f36}
+.next{color:#fff;background:var(--green)}
+.primary:hover,.next:hover{text-decoration:underline}
+.small{font-size:.98rem;color:var(--sub)}
+header .small{color:#e3eee8}
+nav{padding:1.2rem 0 .65rem}
+nav ol{list-style:none;padding:0;display:flex;flex-wrap:wrap;gap:.55rem;margin:0}
+nav a{display:block;min-height:44px;padding:.45rem .75rem;background:#fff;border:1px solid var(--line);border-radius:.7rem;font-size:1rem;line-height:1.5;font-weight:650}
+section{margin:1.15rem 0 1.4rem;padding:clamp(1rem,3.5vw,2rem);background:var(--card);border:1px solid var(--line);border-radius:1rem}
+.step{display:flex;align-items:center;gap:.65rem;margin-bottom:.75rem}
+.num{display:grid;place-items:center;width:2.35rem;height:2.35rem;border-radius:50%;background:var(--green);color:white;font-weight:800;flex-shrink:0}
+.step .small{margin:0}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.85rem;margin:1rem 0}
+.tile,.quote,.note{border:1px solid var(--line);border-radius:.75rem;padding:1rem;background:var(--soft);margin:0}
+.tile.muted{background:#f8f8f5}
+.tile p:last-child,.quote p:last-child,.note p:last-child{margin-bottom:0}
+.note{background:var(--warm);color:var(--warm-ink);border-color:#c6b581;margin-block:1rem}
+.note a{color:#493915}
+.source{font-size:.98rem;line-height:1.6;color:var(--sub);margin-block:.7rem 0}
+.source a{display:inline-block;padding-block:.2rem}
+details{border:1px solid var(--line);border-radius:.75rem;margin:1rem 0;background:#fff}
+details[open]{background:var(--soft)}
+summary{cursor:pointer;min-height:44px;padding:.8rem 1rem;color:var(--green);font-weight:750}
+summary:hover{text-decoration:underline}
+.reveal{padding:.2rem 1rem 1rem}
+.reveal > :last-child{margin-bottom:0}
+.value{font-size:1.6rem;line-height:1.3;font-weight:800;display:block;margin:.3rem 0}
+.big-result{font-size:2.1rem;line-height:1.2;font-weight:800;margin:.3rem 0 .7rem}
+.timeline{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:.65rem;margin:.8rem 0 1rem}
+.date{display:block;font-weight:800;font-variant-numeric:tabular-nums;font-size:clamp(1.15rem,2.6vw,1.5rem)}
+.delta{border-radius:.55rem;background:var(--green);color:#fff;font-weight:800;padding:.35rem .6rem;text-align:center}
+blockquote{margin:.8rem 0;padding:.8rem 1rem;border-left:.3rem solid var(--green);background:#f1f7f3}
+blockquote p:last-child{margin-bottom:0}
+ul{padding-left:1.4em}
+li+li{margin-top:.25rem}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:1rem;margin-top:1.2rem}
+footer{padding:1rem 0 2rem;color:var(--sub);font-size:.98rem}
+@media(max-width:38rem){body{font-size:1.12rem}.wrap{width:min(100% - 1.2rem,58rem)}header{padding:2rem 0 1.55rem}.grid{grid-template-columns:1fr}.timeline{grid-template-columns:1fr;gap:.35rem}.delta{justify-self:start}.actions{gap:.7rem}}
+@media print{header{background:none;color:var(--ink);padding:0}header .small,header a{color:var(--ink)}section{break-inside:avoid;border:1px solid #777}.primary,.next,.delta{background:#fff;color:#000;border:1px solid #555}}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">跳到演示正文</a>
+<header id="top">
+  <div class="wrap">
+    <p class="eyebrow"><span class="badge">本心库 PlainVault · 离线演示</span>　约 3 分钟</p>
+    <h1>换个 AI，也能接着做</h1>
+    <p>你不用反复介绍自己，也不用每次从头解释项目。重要信息由你保管，获得授权的助手读同一份资料。</p>
+    <a class="primary" href="#step1">开始体验 <span aria-hidden="true">↓</span></a>
+    <p class="small">以下是基于随包虚构文件的模拟对话，不是真实客户端录像或实际 AI 调用。本页不调用 AI、不联网、不采集资料、不扫描或修改本机文件；原件链接由你主动打开。</p>
+  </div>
+</header>
+<main class="wrap" id="main">
+<nav aria-label="演示步骤">
+<ol>
+  <li><a href="#step1">1. 你的麻烦</a></li>
+  <li><a href="#step2">2. 同一份偏好</a></li>
+  <li><a href="#step3">3. 接续项目</a></li>
+  <li><a href="#step4">4. 本人决定</a></li>
+  <li><a href="#step5">5. 亲自试用</a></li>
+</ol>
+</nav>
+<section id="step1" aria-labelledby="title1">
+  <div class="step"><span class="num" aria-hidden="true">1</span><p class="small">第 1 步 · 约 20 秒</p></div>
+  <h2 id="title1">换了助手，之前的事又要说一遍？</h2>
+  <div class="grid">
+    <div class="tile muted"><h3>以前</h3><p>助手甲知道我的习惯。助手乙不知道我是谁、哪个版本有效、接下来该做什么。</p></div>
+    <div class="tile"><h3>本心库的做法</h3><p>把确认过的长期偏好、当前项目状态和重要决定放在自己的普通 Markdown 文件中。换助手，不必换一套资料。</p></div>
+  </div>
+  <p class="small">文件始终由你掌握；能否直接读取，仍取决于助手实际具备的本地访问能力和你的授权。</p>
+  <div class="actions"><a class="next" href="#step2">看看两位助手怎么接上 <span aria-hidden="true">→</span></a></div>
+</section>
+<section id="step2" aria-labelledby="title2">
+  <div class="step"><span class="num" aria-hidden="true">2</span><p class="small">第 2 步 · 约 35 秒</p></div>
+  <h2 id="title2">不用给第二位助手再介绍一遍自己</h2>
+  <p>假设你已允许两位助手只读取示例个人档案中「工作语言与输出偏好」这一栏目，且当前任务确实需要。</p>
+  <div class="quote">
+    <h3>同一份 USER.md（虚构占位）</h3>
+    <p>工作语言偏好：中文<br>输出风格偏好：先结论后依据</p>
+    <p class="source">核对原件：<a href="../vault/personal/USER.md">USER.md</a></p>
+  </div>
+  <details>
+    <summary>点击查看助手甲的模拟回答</summary>
+    <div class="reveal"><p>好的，根据这一个已授权栏目，我会用中文，先说结论，再说明依据。</p></div>
+  </details>
+  <details>
+    <summary>换助手了！点击查看助手乙的模拟回答</summary>
+    <div class="reveal"><p>我也按同一份个人档案的这个栏目来：中文，先结论后依据。不需要依赖助手甲的聊天记忆。</p></div>
+  </details>
+  <p class="small">普通问答不自动读取档案；获准且确需背景时，先查看普通信息（L1）的标题地图，再读必要栏目。真实敏感资料默认不读、不外发。</p>
+  <div class="actions"><a class="next" href="#step3">试试接续一个项目 <span aria-hidden="true">→</span></a></div>
+</section>
+<section id="step3" aria-labelledby="title3">
+  <div class="step"><span class="num" aria-hidden="true">3</span><p class="small">第 3 步 · 约 55 秒</p></div>
+  <h2 id="title3">现在换个助手，哪份报名说明才算数？</h2>
+  <p>你正在筹办虚构的「邻里开放日」。原助手离开了，新助手需要核查报名截止和物料统计是否冲突，但不能直接改正式说明。</p>
+  <div class="grid">
+    <div class="tile"><h3>项目接续入口</h3><p><a href="../vault/projects/community/CURRENT.md">CURRENT.md</a><br>查当前生效版本和唯一下一步。</p></div>
+    <div class="tile"><h3>批准依据</h3><p><a href="../vault/projects/community/DECISIONS.md">DECISIONS.md</a><br>查哪份版本获批、哪些操作被禁止。</p></div>
+  </div>
+  <details>
+    <summary>先猜一猜 v0.1 还是 v0.2，再展开核对</summary>
+    <div class="reveal">
+      <p class="big-result">现行：v0.2</p>
+      <p>两位助手都应以 CURRENT 的指针和 DECISIONS 中 D-001 的批准为依据。v0.1 保留只读；D-002 要求仅改核查草稿。</p>
+      <div class="timeline" aria-label="物料统计和报名截止相隔24小时">
+        <div><span class="small">物料统计（草稿待核）</span><span class="date">4 月 7 日 18:00</span></div>
+        <div class="delta">相差 24 小时</div>
+        <div><span class="small">报名截止（现行）</span><span class="date">4 月 8 日 18:00</span></div>
+      </div>
+      <p>如果物料统计时间属实，最后一天报名的人可能没被算进去。先向采购方核实；获准后只在草稿写建议，回读确认，等待本人批准换版。不要覆盖已发布的说明。</p>
+      <p class="source">均为 2026 年虚构日期。核对：<a href="../vault/projects/community/docs/registration-v0.2.md">正式说明 v0.2</a> · <a href="../vault/projects/community/drafts/deadline-check-draft.md">待核草稿</a></p>
+    </div>
+  </details>
+  <div class="actions"><a class="next" href="#step4">谁来决定新的长期记录？ <span aria-hidden="true">→</span></a></div>
+</section>
+<section id="step4" aria-labelledby="title4">
+  <div class="step"><span class="num" aria-hidden="true">4</span><p class="small">第 4 步 · 约 40 秒</p></div>
+  <h2 id="title4">有用的信息可以积累，但不替你做决定</h2>
+  <p>下面两句话是新编的虚构示例，不是 USER.md 中已有的内容。你会把哪一句留下？</p>
+  <details>
+    <summary>「这次请用英文回复。」</summary>
+    <div class="reveal"><p><strong>只用于本次。</strong> 不能自动把临时要求改成长期语言偏好。</p></div>
+  </details>
+  <details>
+    <summary>「以后项目汇报尽量控制在一页。」</summary>
+    <div class="reveal">
+      <p><strong>可作长期候选，尚未入档。</strong> 先追溯本人原话、核对旧记录、确认适用范围；本人可以批准、修改后批准、暂缓或拒绝。批准候选也只是隔离出件，正式写入 USER.md 还须另行明确授权，写前备份、写后回读。</p>
+      <p class="source">核对：<a href="../vault/templates/personal-change.md">个人信息逐项改动单（人工模板）</a></p>
+    </div>
+  </details>
+  <p class="small">这里点选只展开解释，不执行审批，不保存或修改任何文件。</p>
+  <div class="actions"><a class="next" href="#step5">我想自己试一下 <span aria-hidden="true">→</span></a></div>
+</section>
+<section id="step5" aria-labelledby="title5">
+  <div class="step"><span class="num" aria-hidden="true">5</span><p class="small">第 5 步 · 约 30 秒，实际试用不限时</p></div>
+  <h2 id="title5">现在用随包的虚构资料亲自试一次</h2>
+  <p>解压完整示例包到独立新目录，浏览器打开本页，文本编辑器打开相对链接中的 Markdown 原件。无需先装工具，也不必提供真实个人资料。</p>
+  <p>如果你的助手确实有本地读取能力且你已授权它只读这一示例目录，可以把这句话交给它，再换另一位助手试试：</p>
+  <blockquote><p>请从 vault/AGENTS.md 开始，按指引找到社区活动报名项目。哪个版本生效？报名截止与物料统计相差多久？如果要提建议，应该写在哪里？列依据，只读本示例，不改文件。</p></blockquote>
+  <div class="note"><strong>读不到本地文件怎么办？</strong><p>由你提供必要且已脱敏的片段，注明版本和缺件。助手应直接说明没有本地读权，而不是假称已读取或保存。涉及个人敏感资料不要顺手分享。</p></div>
+  <h3>愿意反馈吗？</h3>
+  <ul>
+    <li>换助手后，是否少解释了一次背景？</li>
+    <li>是否都找到 v0.2、24 小时差和草稿边界？</li>
+    <li>哪一步不顺手，或者还让你担心？</li>
+  </ul>
+  <p class="small">如果愿意，把这三条答案主动反馈给项目维护者即可。请只分享虚构试用情况、不附私人文件或对话。此页没有提交按钮，不收集任何信息。</p>
+  <div class="actions">
+    <a class="next" href="workflow.md">继续读试用指南 <span aria-hidden="true">→</span></a>
+    <a href="../README.md">返回项目说明</a>
+    <a href="#top">回到开头</a>
+  </div>
+</section>
+</main>
+<footer class="wrap">
+  <p><strong>关于这页：</strong>原生 HTML 折叠和页面跳转，无需 JavaScript，也不会访问网络、调用模型或读取系统。键盘可用 Tab/Shift+Tab 选择链接和展开项，Enter 打开，空格也可展开。请在解压后的原下载包中打开本页；GitHub 网页通常不会直接渲染 HTML 交互，可改读 <a href="workflow.md">Markdown 试用指南</a>。演示不代表所有客户端、系统和跨设备接续已经验收。</p>
+</footer>
+</body>
+</html>

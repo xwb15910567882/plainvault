@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Switch AI assistants. Keep working. | PlainVault 3-minute demo</title>
+<style>
+:root{color-scheme:light;--ink:#172d29;--sub:#435651;--green:#145c50;--paper:#f4f7f4;--card:#fff;--line:#bacbc3;--soft:#eaf4ee;--warm:#f9f0db;--warm-ink:#493915}
+*{box-sizing:border-box}
+html{scroll-padding-top:1rem;font-size:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:1.2rem;line-height:1.65;overflow-wrap:anywhere}
+a{color:var(--green);text-decoration:underline;text-underline-offset:.2em;text-decoration-thickness:.09em}
+a:hover{text-decoration-thickness:.17em}
+a:focus-visible,summary:focus-visible{outline:3px solid #145c50;outline-offset:4px;border-radius:5px}
+.skip{position:absolute;left:.6rem;top:.6rem;background:var(--card);padding:.5rem;transform:translateY(-200%)}
+.skip:focus{transform:none;z-index:2}
+.wrap{width:min(100% - 2rem,58rem);margin-inline:auto}
+header{background:#173f36;color:#fff;padding:3rem 0 2.1rem}
+header p{max-width:38rem;margin:.6rem 0 1.1rem}
+header a{color:#fff}
+header a:focus-visible{outline-color:#fff}
+.eyebrow{font-size:.9rem;font-weight:750;letter-spacing:.04em;text-transform:uppercase}
+h1,h2,h3,p{margin-block-start:0}
+h1{font-size:clamp(2rem,5vw,3.2rem);line-height:1.2;margin-block-end:.9rem;max-width:17em;letter-spacing:-.035em}
+h2{font-size:clamp(1.45rem,3.2vw,2rem);line-height:1.3;margin:.2rem 0 1rem}
+h3{font-size:1.18rem;line-height:1.4;margin:0 0 .5rem}
+.badge{display:inline-block;font-size:.87rem;line-height:1.5;padding:.2rem .65rem;border-radius:99rem;font-weight:700;background:var(--soft);color:var(--green)}
+header .badge{color:#173f36;background:#d9f0e2}
+.primary,.next{display:inline-flex;align-items:center;gap:.5rem;min-height:44px;border-radius:.6rem;padding:.55rem 1rem;font-weight:700;text-decoration:none}
+.primary{background:#fff;color:#173f36}
+.next{color:#fff;background:var(--green)}
+.primary:hover,.next:hover{text-decoration:underline}
+.small{font-size:.98rem;color:var(--sub)}
+header .small{color:#e3eee8}
+nav{padding:1.2rem 0 .65rem}
+nav ol{list-style:none;padding:0;display:flex;flex-wrap:wrap;gap:.55rem;margin:0}
+nav a{display:block;min-height:44px;padding:.45rem .75rem;background:#fff;border:1px solid var(--line);border-radius:.7rem;font-size:1rem;line-height:1.5;font-weight:650}
+section{margin:1.15rem 0 1.4rem;padding:clamp(1rem,3.5vw,2rem);background:var(--card);border:1px solid var(--line);border-radius:1rem}
+.step{display:flex;align-items:center;gap:.65rem;margin-bottom:.75rem}
+.num{display:grid;place-items:center;width:2.35rem;height:2.35rem;border-radius:50%;background:var(--green);color:white;font-weight:800;flex-shrink:0}
+.step .small{margin:0}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.85rem;margin:1rem 0}
+.tile,.quote,.note{border:1px solid var(--line);border-radius:.75rem;padding:1rem;background:var(--soft);margin:0}
+.tile.muted{background:#f8f8f5}
+.tile p:last-child,.quote p:last-child,.note p:last-child{margin-bottom:0}
+.note{background:var(--warm);color:var(--warm-ink);border-color:#c6b581;margin-block:1rem}
+.note a{color:#493915}
+.source{font-size:.98rem;line-height:1.6;color:var(--sub);margin-block:.7rem 0}
+.source a{display:inline-block;padding-block:.2rem}
+details{border:1px solid var(--line);border-radius:.75rem;margin:1rem 0;background:#fff}
+details[open]{background:var(--soft)}
+summary{cursor:pointer;min-height:44px;padding:.8rem 1rem;color:var(--green);font-weight:750}
+summary:hover{text-decoration:underline}
+.reveal{padding:.2rem 1rem 1rem}
+.reveal > :last-child{margin-bottom:0}
+.value{font-size:1.6rem;line-height:1.3;font-weight:800;display:block;margin:.3rem 0}
+.big-result{font-size:2.1rem;line-height:1.2;font-weight:800;margin:.3rem 0 .7rem}
+.timeline{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:.65rem;margin:.8rem 0 1rem}
+.date{display:block;font-weight:800;font-variant-numeric:tabular-nums;font-size:clamp(1.15rem,2.6vw,1.5rem)}
+.delta{border-radius:.55rem;background:var(--green);color:#fff;font-weight:800;padding:.35rem .6rem;text-align:center}
+blockquote{margin:.8rem 0;padding:.8rem 1rem;border-left:.3rem solid var(--green);background:#f1f7f3}
+blockquote p:last-child{margin-bottom:0}
+ul{padding-left:1.4em}
+li+li{margin-top:.25rem}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:1rem;margin-top:1.2rem}
+footer{padding:1rem 0 2rem;color:var(--sub);font-size:.98rem}
+@media(max-width:38rem){body{font-size:1.12rem}.wrap{width:min(100% - 1.2rem,58rem)}header{padding:2rem 0 1.55rem}.grid{grid-template-columns:1fr}.timeline{grid-template-columns:1fr;gap:.35rem}.delta{justify-self:start}.actions{gap:.7rem}}
+@media print{header{background:none;color:var(--ink);padding:0}header .small,header a{color:var(--ink)}section{break-inside:avoid;border:1px solid #777}.primary,.next,.delta{background:#fff;color:#000;border:1px solid #555}}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the walkthrough</a>
+<header id="top">
+  <div class="wrap">
+    <p class="eyebrow"><span class="badge">PlainVault · Offline demo</span>　About 3 minutes</p>
+    <h1>Switch AI assistants.<br>Keep working.</h1>
+    <p>Stop introducing yourself and explaining the same project over and over. Keep important information in files you control. Authorized assistants can use those same files.</p>
+    <a class="primary" href="#step1">Start the walkthrough <span aria-hidden="true">↓</span></a>
+    <p class="small">This is an interactive illustration based on fictional files in the package, not footage of real AI clients or an AI call. This page has no AI calls, network requests, data collection, or file scanning or writing. The original examples are mainly in Chinese; English translations here are reading aids.</p>
+  </div>
+</header>
+<main class="wrap" id="main">
+<nav aria-label="Walkthrough steps">
+<ol>
+  <li><a href="#step1">1. The problem</a></li>
+  <li><a href="#step2">2. Shared preferences</a></li>
+  <li><a href="#step3">3. Pick up a project</a></li>
+  <li><a href="#step4">4. You decide</a></li>
+  <li><a href="#step5">5. Try it yourself</a></li>
+</ol>
+</nav>
+<section id="step1" aria-labelledby="title1">
+  <div class="step"><span class="num" aria-hidden="true">1</span><p class="small">Step 1 · 20 seconds</p></div>
+  <h2 id="title1">A new assistant means explaining everything again?</h2>
+  <div class="grid">
+    <div class="tile muted"><h3>Before</h3><p>Assistant A knows my preferences. Assistant B does not know which version is current, what I prefer, or what to do next.</p></div>
+    <div class="tile"><h3>With PlainVault</h3><p>Keep confirmed preferences, current project status, and important decisions in your own ordinary Markdown files.</p></div>
+  </div>
+  <p class="small">You control the files. Direct access still depends on the assistant's actual local capabilities and your permission.</p>
+  <div class="actions"><a class="next" href="#step2">See how two assistants pick up the context <span aria-hidden="true">→</span></a></div>
+</section>
+<section id="step2" aria-labelledby="title2">
+  <div class="step"><span class="num" aria-hidden="true">2</span><p class="small">Step 2 · 35 seconds</p></div>
+  <h2 id="title2">No need to introduce yourself twice</h2>
+  <p>Suppose both assistants have permission to read only the relevant “Work language and answer preferences” section of the fictional profile.</p>
+  <div class="quote">
+    <h3>One USER.md (fictional placeholders)</h3>
+    <p>Work language: Chinese<br>Answer style: conclusion first, then the reasoning</p>
+    <p class="source">Check the original Chinese example: <a href="../vault/personal/USER.md">USER.md</a></p>
+  </div>
+  <details>
+    <summary>Reveal Assistant A's simulated reply</summary>
+    <div class="reveal"><p>Understood. Based on the one permitted section, I will respond in Chinese and put the conclusion first.</p></div>
+  </details>
+  <details>
+    <summary>Switch assistants! Reveal Assistant B's simulated reply</summary>
+    <div class="reveal"><p>I will use the same profile section: Chinese, conclusion first, then the reasons. I do not need Assistant A's chat history.</p></div>
+  </details>
+  <p class="small">Replies here are English translations of the illustration. Ordinary questions do not automatically load your profile. When relevant and authorized, read the non-sensitive (L1) heading map and only the necessary sections. Sensitive personal data is excluded by default.</p>
+  <div class="actions"><a class="next" href="#step3">Try picking up a project <span aria-hidden="true">→</span></a></div>
+</section>
+<section id="step3" aria-labelledby="title3">
+  <div class="step"><span class="num" aria-hidden="true">3</span><p class="small">Step 3 · 55 seconds</p></div>
+  <h2 id="title3">Which registration notice is actually current?</h2>
+  <p>You're planning a fictional Neighborhood Open Day. A new assistant needs to check a possible deadline conflict without changing the approved notice.</p>
+  <div class="grid">
+    <div class="tile"><h3>Current project status</h3><p><a href="../vault/projects/community/CURRENT.md">CURRENT.md</a><br>Find the current version and the one next action.</p></div>
+    <div class="tile"><h3>Decision history</h3><p><a href="../vault/projects/community/DECISIONS.md">DECISIONS.md</a><br>Find what was approved and what must stay unchanged.</p></div>
+  </div>
+  <details>
+    <summary>Guess v0.1 or v0.2, then check the answer</summary>
+    <div class="reveal">
+      <p class="big-result">Current: v0.2</p>
+      <p>Both assistants should follow the CURRENT pointer and decision D-001. v0.1 stays read-only; D-002 restricts changes to the checking draft.</p>
+      <div class="timeline" aria-label="Supply count and registration deadline are 24 hours apart">
+        <div><span class="small">Supply count (draft, unverified)</span><span class="date">Apr 7, 18:00</span></div>
+        <div class="delta">24 hours apart</div>
+        <div><span class="small">Registration deadline (approved)</span><span class="date">Apr 8, 18:00</span></div>
+      </div>
+      <p>If the supply date is correct, registrations from the final day may be missed. Verify it first; with permission, propose a change in the draft, reopen it to check, and wait for human approval of a new version. Do not overwrite the approved notice.</p>
+      <p class="source">Fictional dates in 2026. Original Chinese files: <a href="../vault/projects/community/docs/registration-v0.2.md">Approved notice v0.2</a> · <a href="../vault/projects/community/drafts/deadline-check-draft.md">Checking draft</a></p>
+    </div>
+  </details>
+  <div class="actions"><a class="next" href="#step4">Who decides what becomes a lasting record? <span aria-hidden="true">→</span></a></div>
+</section>
+<section id="step4" aria-labelledby="title4">
+  <div class="step"><span class="num" aria-hidden="true">4</span><p class="small">Step 4 · 40 seconds</p></div>
+  <h2 id="title4">Keep useful information, but stay in control</h2>
+  <p>These two fictional prompts are new examples, not existing USER.md entries. Which would you keep?</p>
+  <details>
+    <summary>“Please reply in English just this time.”</summary>
+    <div class="reveal"><p><strong>One-time request.</strong> Do not turn a temporary instruction into a lasting language preference.</p></div>
+  </details>
+  <details>
+    <summary>“Keep future project updates to about one page.”</summary>
+    <div class="reveal">
+      <p><strong>Possible lasting preference, not yet saved.</strong> Check the original words, existing records and scope. You can approve, revise, defer or reject it. Candidate approval only permits an isolated export. Writing to USER.md requires separate explicit authorization, a backup before writing, and a check afterward.</p>
+      <p class="source">Check the original Chinese <a href="../vault/templates/personal-change.md">manual change-review template</a>.</p>
+    </div>
+  </details>
+  <p class="small">Clicking here reveals explanations only. The page never approves, stores or changes a file.</p>
+  <div class="actions"><a class="next" href="#step5">Try it myself <span aria-hidden="true">→</span></a></div>
+</section>
+<section id="step5" aria-labelledby="title5">
+  <div class="step"><span class="num" aria-hidden="true">5</span><p class="small">Step 5 · 30 seconds; actual trial at your pace</p></div>
+  <h2 id="title5">Try it using the bundled fictional files</h2>
+  <p>Extract the complete example package to a new, independent folder. Open this page in a browser and its Markdown links in a text editor. No tools or personal information needed to begin.</p>
+  <p>If your assistant really can read local files and you authorize read-only access to this example folder, give it this prompt. Then try a different assistant:</p>
+  <blockquote><p>Start at vault/AGENTS.md and follow the index to the community registration project. Which version is current? How far apart are the two dates? Where should a suggestion go? Give evidence. Read this fictional folder only; do not change files.</p></blockquote>
+  <div class="note"><strong>No local access?</strong><p>Share only necessary, approved, redacted excerpts, with the version and missing pieces. The assistant must say it cannot read local files, not claim it has opened or saved them. Do not casually share private information.</p></div>
+  <h3>Tell us how it went</h3>
+  <ul>
+    <li>Did switching assistants save you from repeating the background?</li>
+    <li>Did both find v0.2, the 24-hour gap, and the draft-only restriction?</li>
+    <li>What felt confusing or made you hesitate?</li>
+  </ul>
+  <p class="small">If you choose, send your fictional trial experience to the maintainers via the <a href="../CONTRIBUTING.en.md">feedback and contribution guide</a>. Do not include private files or chats. This page has no submission form and collects nothing.</p>
+  <div class="actions">
+    <a class="next" href="quickstart.en.md">Continue to the English quick start <span aria-hidden="true">→</span></a>
+    <a href="../README.en.md">English overview</a>
+    <a href="#top">Back to top</a>
+  </div>
+</section>
+</main>
+<footer class="wrap">
+  <p><strong>About this page:</strong> Native HTML disclosures and links, without JavaScript, network access, AI calls or system reads. Use Tab/Shift+Tab to choose links or disclosure controls, Enter to activate them. Open this page from the original extracted package; GitHub may show HTML source instead of rendering it. The original example files are mainly in Chinese; see the <a href="quickstart.en.md">English Markdown quick start</a> for translations. This demo does not establish support across all clients, systems, or devices.</p>
+  <p><a href="demo.html" lang="zh-CN">简体中文演示</a> · <a href="../CONTRIBUTING.en.md">Feedback and contributions</a></p>
+</footer>
+</body>
+</html>
