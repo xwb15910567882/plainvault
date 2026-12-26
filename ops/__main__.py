@@ -12,6 +12,7 @@ from .brief import run_brief_compare, run_brief_confirm, run_brief_show, run_bri
 from .doctor import run_doctor
 from .governance import run_check_skills, run_conflicts, run_init, run_triage_preview
 from .restore import run_verify_restore
+from .safe_io import run_safe_write
 
 _REV64_RE = re.compile(r"^[0-9A-F]{64}$")
 
@@ -98,6 +99,14 @@ def build_parser() -> argparse.ArgumentParser:
     ini = sub.add_parser("init", help="Initialize an empty target directory with starter allowlist")
     ini.add_argument("--target", required=True, help="Explicit existing empty target directory")
 
+    sw = sub.add_parser("safe-write", help="Controlled atomic overwrite of an existing non-restricted vault file")
+    sw.add_argument("--root", required=True, help="Explicit vault root directory")
+    sw.add_argument("--target", required=True, help="Vault-relative path of the existing target file")
+    sw.add_argument("--source", required=True, help="External source file path")
+    sw.add_argument("--backup-dir", required=True, help="External directory for exclusive original backup")
+    sw.add_argument("--expected-sha256", help="Expected 64-hex SHA-256 of the current target (required with --apply)")
+    sw.add_argument("--apply", action="store_true", help="Apply write after precheck and exclusive backup")
+
     return parser
 
 
@@ -176,6 +185,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "init":
         payload, code = run_init(args.target)
+        _emit(payload)
+        return code
+
+    if args.command == "safe-write":
+        if args.expected_sha256 is not None and not _REV64_RE.fullmatch(args.expected_sha256.strip().upper()):
+            return _emit_arg_error("INVALID_EXPECTED_SHA256")
+        if args.apply and args.expected_sha256 is None:
+            return _emit_arg_error("EXPECTED_SHA256_REQUIRED")
+        payload, code = run_safe_write(
+            args.root,
+            args.target,
+            args.source,
+            args.backup_dir,
+            expected_sha256=args.expected_sha256,
+            apply=args.apply,
+        )
         _emit(payload)
         return code
 
