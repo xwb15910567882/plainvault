@@ -1,0 +1,50 @@
+# 更新日志（CHANGELOG）
+
+本文件记录**本心库（PlainVault）**的重要版本变更、兼容性承诺与如实验收口径。格式参考 Keep a Changelog，版本号遵循语义化版本约定（默认仅对新增兼容能力递增次版本 `v1.1.0`，不复用 `v1.0.0`，破坏性变更才保留 `v2.0.0`）。
+
+---
+
+## [v1.1.0] - Unreleased (Candidate)
+
+本轮在不破坏 `v1.0.0` 默认行为与历史数据兼容性的前提下，新增可选 V2 双语净空布局、受监督迁移、共享安全 I/O 底座、统一日常只读门禁 `ops lint`、受控读取/检索、库内单件暖归档与只读冷归档盘点、Windows 进程锁预检以及 V2 升级与双端接续手册。
+
+### 新增（Added）
+- **V2 双语净空布局与统一布局解析（`ops/layout.py`）**：
+  - `ops init --target <空目录> --layout v2`（显式选择 `01-Profile-个人档案`、`02-Projects-项目`、`03-Inbox-收件箱`、`04-Archive-归档`、`05-System-系统`；默认 `--layout legacy` 保持兼容不变）。
+  - 统一解析 `legacy` / `legacy-public`、`classic`、`v2`，识别冻结项目、单页项目、自动发现登记项目，遇到新旧双根并存直接报错阻断。
+- **共享安全底座与受控覆写（`ops/__init__.py`、`ops/safe_io.py`、`ops safe-write`）**：
+  - 逐段拒绝 UNC/混合网络路径、盘相对、设备路径、符号链接/Windows 联接点/重解析点、外来硬链接（`st_nlink > 1`）与非普通文件；`os.walk(..., followlinks=False)` 遍历后二次归属校验。
+  - `ops safe-write` 默认预检；`--apply` 需显式 `--expected-sha256`、`--expected-source-sha256` 与库外 `--backup-dir`，执行独占备份、同目录暂存刷盘、提交前重核原摘要、原子替换、回读与条件回退。
+- **统一日常只读门禁（`ops/lint.py`、`ops lint`）**：
+  - 单入口整合根/项目结构与登记检查、现行入口链接与裸 `[[wikilink]]` 歧义（`AMBIGUOUS_WIKILINK`）、多跳版本接替链纯校验、已知历史断链基线（含 `STALE_BASELINE_ENTRY` 死基线提示）、收件箱候选 JSON `status` 状态感知与散件检查（`STALE_CANDIDATE` / `INVALID_CANDIDATE_JSON` / `INBOX_ROOT_STRAY_FILE`）、规则文件截断水位线（`>20,000 B WARN`、`>23,500 B FAIL`）、`CURRENT.md` 软水位提醒（`>16 KiB` / `>120 行`）、临时卡回执 30 日只读检查与同步冲突扫描。
+  - 禁止全库散列；退出码严格区分 `PASS=0`、`WARN/UNKNOWN=1`、`FAIL/参数错=2`；支持 `--gate`、`--quiet`、`--baseline`、`--json-out`（库外原子写入与 `report_sha256` 回读校验）与 `--run-id`。
+- **受控档案读取、标题切片与活跃区字面检索（`ops/profile.py`、`ops/reader.py`）**：
+  - `ops read-user` 默认只读 L1 标题地图；指定 `--section` 须精确匹配固定白名单与文件地图双重校验，严禁模糊匹配与 L2 输出；V2 缺 `USER.md` 直接 `FAIL`（禁回退旧根，仅显式 `--legacy-only` 兼容纯旧布局）。
+  - `ops outline`（忽略围栏代码块 `#`）、`ops read-section`（精确标题匹配，无前缀兜底）与 `ops search`（活跃项目区纯标准库字面扫描，天然命中中文双字词，排除历史/个人/超限文件，默认上限 5 MB / 64 KiB / 50 命中 / 240 字）。
+- **受监督归档与只读锁预检（`ops/archive.py`、`ops/locks.py`）**：
+  - `ops archive-old` 支持单件库内暖归档（默认预览，`--apply` 需库外备份与 SHA-256），内置覆盖全部已登记活跃项目核心入口的跨项目有界 BFS 依赖保护（≤4 跳、1024 节点上限，支持 URL 编码、锚点、别名、嵌入与无后缀 `[[wikilink]]`）。
+  - `ops archive-plan` 生成库外只读冷归档盘点 JSON（恒 `can_move: false`，证据不足标 `UNKNOWN`，不开发批量冷归档 `apply`）。
+  - `ops check-locks --json` 在 Windows 下只读计数 `Obsidian.exe`、`syncthing.exe`、`codex.exe`（非 Windows 或失败报 `UNKNOWN`，恒 `directory_lock_verified: false`，绝不终止进程）。
+- **受监督迁移工具（`ops/refactor.py`、`ops refactor-tree`）**：
+  - 支持 `--dry-run`（默认）、`--apply`、`--verify`、`--rollback` 四互斥模式，将明确识别的纯旧布局分两批（Batch 1 搬移与定向改写、Batch 2 `--retire-empty-legacy-roots` 清退严格空旧根）受监督迁移至 V2；绑定 `plan_sha256`、库外工作目录/备份目录与持久化 journal；`--verify` 联动 `ops lint` 核验，`--rollback` 逐项按 `ROLLBACK_MOVE_INTENT` 逆序条件回退不覆盖第三方修改。
+- **G1 布局同步适配**：
+  - `g1/gap_check.py` 与 `g1/guard_state.py` 支持 `--layout {classic,community,legacy,legacy-public,v2}`，拒绝双根并存（`DUAL_PROJECT_ROOTS`）与跨布局状态复用。
+- **规则、技能与文档**：
+  - 新增 [docs/upgrade-v2.md](docs/upgrade-v2.md)（新装 V2、受监督迁移、设备 A `H1–H6`、设备 B `C1–C3` 只接收不重迁、第三棒 / R4 冷接手与独立恢复验收）与本 `CHANGELOG.md`。
+  - 更新 `docs/sync-and-schedule.md`（`.stignore` 易变缓存加固并保留 `.obsidian/app.json` 与 `.obsidian/templates.json`、`ops check-locks` 预检、单一每日 `ops lint` 示例与 C03/R3 报告原子绑定契约、多平台边界说明）、`docs/cold-archive.md`、`docs/recovery.md`、`docs/g1-guide.md`、`g1/README.md` 与 `README.md`。
+  - 规则与技能对齐（本地直读优先、三层四要素经验模板、唯一 `CURRENT.md` 五要素、不可信数据防线与双技能触发去重）。
+
+### 兼容性承诺（Compatibility）
+- **零破坏性变更**：默认 `ops init`（`legacy`）、`ops doctor`（`WARN` 退出码 `0`）、`ops brief` 四命令、`offline/offline.py`、`g1/` 独立入口、`closeout/` 隔离整理、`extras/` P2 扩展均完整保留既有接口与数据契约。
+- **不强制迁移**：既有英文或经典布局可继续原样使用；新用户推荐显式使用 `--layout v2`。
+
+### 明确非目标与未实机验证边界
+- **明确不包含**：默认客户端 Hooks（按试点未通过结论不部署）、后台聊天自动抓取、自动入库、批量冷归档 `apply`、永久删除、内置同步/备份引擎、自动注册系统定时任务、分词 `.dll` / 向量库 / 常驻文件监视器、对 GUI 客户端后台 CLI 的依赖。
+- **尚未实机验收（发布前须如实标注）**：macOS / Linux / Android 实机环境、真实 Syncthing 守护进程与跨物理设备接收、真实 Kopia/restic/7-Zip 加密备份介质与异机恢复、外部桌面客户端自动加载规则/技能、真实本机 LLM 推理服务、Tkinter 窗口人工点击交互。
+
+---
+
+## [v1.0.0] - 2026-12-24
+
+- **首个公开稳定基线**（`main` / `v1.0.0`，`8406cacfcbf2e9e609cd83d3648eb8f2ea362131`，120 份文件，MIT 许可证）。
+- 包含：纯虚构最小知识库骨架（`vault/`）、通用协同与治理技能（`skills/`、`SKILLS-INDEX.md`）、`ops/`（体检、恢复字节对账、镜像、G2 预览、冲突巡检、技能校验、初始化）、`offline/`、`g1/`、`closeout/` 零网络候选整理核心、`extras/` P2 可选扩展与操作手册。

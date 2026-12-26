@@ -10,7 +10,7 @@
 
 ### 第 1 步：正式换版预检与受控启用（`release_apply.py`）
 
-默认仅执行只读预检，不改动任何文件：
+默认仅执行只读预检，不改动任何文件（换版请求 JSON 中 `"layout"` 支持 `"classic"`、`"community"`、`"legacy"`、`"legacy-public"`、`"v2"`）：
 
 ```sh
 python -B -X utf8 g1/release_apply.py --root <项目根> --request <请求.json> --today YYYY-MM-DD
@@ -32,13 +32,17 @@ python -B -X utf8 g1/release_apply.py --root <项目根> --request <请求.json>
 python -B -X utf8 g1/guard_state.py --root vault --layout community --state-file <库外状态.json> --today YYYY-MM-DD --init
 ```
 
-*(经典 `10-项目` 布局省略 `--layout community` 即可；不同布局严禁共用同一个状态文件。)*
+*(支持 `--layout {classic,community,legacy,legacy-public,v2}`；经典 `10-项目` 布局默认 `classic`；V2 双语布局使用 `--layout v2` 并定位 `02-Projects-项目`；`legacy` 与 `legacy-public` 等价于 `community`。**若检测到新旧项目根并存将直接报 `DUAL_PROJECT_ROOTS` 阻断；不同布局严禁共用或静默改写同一个状态文件。**)*
+
+> **日常调度说明**：日常维护推荐统一使用单一每日只读 `ops lint`（见 [sync-and-schedule.md](sync-and-schedule.md)）；**不再**强制单独挂载 `guard_state.py` 定时任务，旧任务保留为按需显式调用。
 
 ### 第 3 步：日常发布查漏与告警去重（`guard_state.py`）
 
 ```sh
 python -B -X utf8 g1/guard_state.py --root vault --layout community --state-file <库外状态.json> --today YYYY-MM-DD
 ```
+
+*(V2 布局请将 `--layout community` 改为 `--layout v2`；`gap_check.py` 同样支持 `--layout {classic,community,legacy,legacy-public,v2}`。)*
 
 - 合法单跳或多跳完整接替链会推进对应健康项目的可信基线。
 - 断链、分叉、重复批号、缺批准、日期倒退或未来日期均触发告警并**保留该异常项目旧可信基线**（同库其他健康项目独立推进）。

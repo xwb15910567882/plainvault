@@ -123,7 +123,7 @@ python -B -X utf8 g1/tests/test_g1.py --workdir g1-test-run
 
     python -B -X utf8 g1/gap_check.py --layout community --root vault --baseline g1/examples/community-baseline.json --today 2026-03-15
 
-默认 classic 使用 10-项目 与 Sentinel_ 编号。community 使用 projects、D- 加 3–8 位数字及 DECISIONS.md。换版请求 JSON 可设置 "layout": "community"，仅允许 CURRENT、README 与 DECISIONS 三个 Markdown 入口。同步回执检查器通过 --entry 选择入口，需另有同步回执，决策记录不能充当同步证据。示范库仅演示已批准的历史切换，不授权再次换版。
+默认 classic 使用 10-项目 与 Sentinel_ 编号。community（及其别名 legacy、legacy-public）使用 projects、D- 加 3–8 位数字及 DECISIONS.md；v2 使用 02-Projects-项目。`gap_check.py` 与 `guard_state.py` 均支持 `--layout {classic,community,legacy,legacy-public,v2}`，检测到新旧项目根并存时直接报 `DUAL_PROJECT_ROOTS` 阻断。换版请求 JSON 可设置 `"layout"`（如 `"community"` 或 `"v2"`），仅允许 CURRENT、README 与 DECISIONS 三个 Markdown 入口。同步回执检查器通过 --entry 选择入口，需另有同步回执，决策记录不能充当同步证据。示范库仅演示已批准的历史切换，不授权再次换版。
 
 批准行使用「- 明确批准」或「- 用户明确批准」开头，批号在批准行中唯一，回执按时间先后追加。每次完整接替须在同一二级标题下先写明确批准行，包含精确批号及新旧相对路径，再写对应通用发布回执。逐级核对文件族、版本头、唯一前后关系、批号与日期。同日不同批可按递增版本接替。缺件、歧义、日期倒退或未来日期均保留旧可信状态。不同布局不共用基线。绝不以重新初始化消除报警。
 
