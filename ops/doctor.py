@@ -47,8 +47,8 @@ _FENCE_RE = re.compile(r"(?ms)^(`{3,}|~{3,})[^\n]*\n.*?^\1[ \t]*$")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]\r\n]*\]\((?:<([^<>\r\n]+)>|([^)\r\n]+))\)")
 _EXTERNAL_SCHEME_RE = re.compile(r"^(?:https?|mailto):", re.I)
-_SPLIT_PROJECT_ENTRY_RE = re.compile(r"^(?:projects|10-项目)/([^/]+)/README\.md$")
-_SINGLE_PROJECT_ENTRY_RE = re.compile(r"^(?:projects|10-项目)/([^/]+\.md)$")
+_SPLIT_PROJECT_ENTRY_RE = re.compile(r"^(?:projects|10-项目|02-Projects-项目)/([^/]+)/README\.md$")
+_SINGLE_PROJECT_ENTRY_RE = re.compile(r"^(?:projects|10-项目|02-Projects-项目)/([^/]+\.md)$")
 _MAX_READ_BYTES = 2 * 1024 * 1024
 
 

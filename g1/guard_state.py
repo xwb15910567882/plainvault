@@ -190,6 +190,25 @@ def _validate_state_path(root: Path, state_str: str) -> tuple[Path | None, str |
     return target, None
 
 
+_LAYOUT_FOLDERS = {
+    "classic": "10-项目",
+    "community": "projects",
+    "legacy-public": "projects",
+    "v2": "02-Projects-项目",
+}
+
+
+def _normalize_layout(layout: str) -> str:
+    if not isinstance(layout, str):
+        raise ValueError("STATE_SCHEMA_INVALID")
+    low = layout.strip().casefold()
+    if low == "legacy":
+        return "legacy-public"
+    if low in _LAYOUT_FOLDERS:
+        return low
+    raise ValueError("STATE_SCHEMA_INVALID")
+
+
 def _load_state(path: Path, expected_layout: str) -> dict:
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_STATE_BYTES:
@@ -205,12 +224,12 @@ def _load_state(path: Path, expected_layout: str) -> dict:
         raise ValueError("STATE_SCHEMA_INVALID")
     if "layout" in data:
         raw_layout = data["layout"]
-        if not isinstance(raw_layout, str) or raw_layout not in ("classic", "community"):
+        if not isinstance(raw_layout, str):
             raise ValueError("STATE_SCHEMA_INVALID")
-        actual_layout = raw_layout
+        actual_layout = _normalize_layout(raw_layout)
     else:
         actual_layout = "classic"
-    if actual_layout != expected_layout:
+    if actual_layout != _normalize_layout(expected_layout):
         raise ValueError("STATE_LAYOUT_MISMATCH")
 
     known = data.get("known")
@@ -250,7 +269,7 @@ def _load_state(path: Path, expected_layout: str) -> dict:
 
 
 def _registered_project_names(root: Path, layout: str) -> list[str]:
-    folder = {"classic": "10-项目", "community": "projects"}[layout]
+    folder = _LAYOUT_FOLDERS[_normalize_layout(layout)]
     index = gap_check.read(root / "AI-INDEX.md")
     project_re = re.compile(gap_check.PROJECT.format(folder=re.escape(folder)))
     return list(dict.fromkeys(x.replace("%20", " ") for x in project_re.findall(index)))
@@ -306,6 +325,11 @@ def run_guard_state(
         if _is_unsupported_win_form(p_str):
             return {"status": "STOP", "reason": "UNSUPPORTED_PATH_FORM", "read_only_vault": True, "state_written": False}, 2
 
+    try:
+        canon_layout = _normalize_layout(layout)
+    except ValueError:
+        return {"status": "STOP", "reason": "INVALID_LAYOUT", "read_only_vault": True, "state_written": False}, 2
+
     if init and enroll:
         return {"status": "STOP", "reason": "INVALID_OPTIONS", "read_only_vault": True, "state_written": False}, 2
 
@@ -333,7 +357,7 @@ def run_guard_state(
         if not state_path.exists():
             return {"status": "STOP", "reason": "STATE_MISSING", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
         try:
-            prev = _load_state(state_path, layout)
+            prev = _load_state(state_path, canon_layout)
         except (OSError, ValueError, UnicodeDecodeError):
             return {"status": "STOP", "reason": "STATE_INVALID", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
         orig_known = set(prev["known"])
@@ -342,20 +366,20 @@ def run_guard_state(
 
     if init:
         try:
-            report = gap_check.inspect(root, None, init=True, enroll=None, today=today, layout=layout)
+            report = gap_check.inspect(root, None, init=True, enroll=None, today=today, layout=canon_layout)
         except (KeyError, ValueError, OSError, UnicodeError) as exc:
             return {"status": "STOP", "reason": str(exc), "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
     else:
         assert prev is not None
         effective_prev = json.loads(json.dumps(prev))
         try:
-            reg_names = _registered_project_names(root, layout)
+            reg_names = _registered_project_names(root, canon_layout)
         except (ValueError, OSError, UnicodeError):
             reg_names = []
         # Prevent gap_check.inspect from auto-enrolling any project other than the explicit --enroll target.
         effective_prev["known"] = sorted(orig_known | {n for n in reg_names if n != enroll})
         try:
-            report = gap_check.inspect(root, effective_prev, init=False, enroll=enroll, today=today, layout=layout)
+            report = gap_check.inspect(root, effective_prev, init=False, enroll=enroll, today=today, layout=canon_layout)
         except (KeyError, ValueError, OSError, UnicodeError) as exc:
             return {"status": "STOP", "reason": str(exc), "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
 
@@ -414,7 +438,7 @@ def run_guard_state(
         return {"status": "STOP", "reason": "STATE_WRITE_FAILED", "read_only_vault": True, "state_written": False, "published": False, "readback_verified": False}, 2
 
     try:
-        reloaded = _load_state(state_path, layout)
+        reloaded = _load_state(state_path, canon_layout)
         if reloaded != next_state:
             raise ValueError("STATE_READBACK_MISMATCH")
     except (OSError, ValueError, UnicodeDecodeError):
@@ -442,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", required=True, help="显式知识库根目录")
     parser.add_argument("--today", required=True, help="显式复核日 YYYY-MM-DD")
     parser.add_argument("--state-file", required=True, help="库外显式状态 JSON 文件路径")
-    parser.add_argument("--layout", choices=("classic", "community"), default="classic")
+    parser.add_argument("--layout", choices=("classic", "community", "legacy", "legacy-public", "v2"), default="classic")
     parser.add_argument("--init", action="store_true", help="仅新建首次状态文件（禁止覆盖已有文件）")
     parser.add_argument("--enroll", help="显式补接入项目名")
     try:

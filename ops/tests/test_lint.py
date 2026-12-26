@@ -1,0 +1,591 @@
+"""Unit and CLI tests for P3 (`ops lint` + Contract 3 + B02/B03/B07/B08/B09/C02/C03/C04/A08/R2/R3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from ops import FAIL, NOT_CONFIGURED, PASS, UNKNOWN, WARN  # noqa: E402
+from ops import doctor as doctor_mod  # noqa: E402
+from ops import governance as gov_mod  # noqa: E402
+from ops import lint as lint_mod  # noqa: E402
+from ops import safe_io as safe_io_mod  # noqa: E402
+from ops.lint import (  # noqa: E402
+    compute_report_sha256,
+    promote_lint_report,
+    run_lint,
+    verify_lint_report,
+)
+
+
+def _make_work_root() -> Path:
+    base = Path(os.environ.get("OPS_TEST_WORKDIR", str(REPO_ROOT / ".ops-test-work")))
+    base.mkdir(parents=True, exist_ok=True)
+    case_dir = base / ("case-" + uuid.uuid4().hex[:12])
+    case_dir.mkdir()
+    return case_dir
+
+
+def _cleanup_work_root(case_dir: Path) -> None:
+    shutil.rmtree(case_dir, ignore_errors=True)
+    parent = case_dir.parent
+    try:
+        if parent.exists() and not any(parent.iterdir()):
+            parent.rmdir()
+    except OSError:
+        pass
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-m", "ops", *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def _check(report: dict[str, object], check_id: str) -> dict[str, object]:
+    for item in report["checks"]:  # type: ignore[union-attr]
+        if item["id"] == check_id:
+            return item
+    raise AssertionError(f"missing check id: {check_id}")
+
+
+def _build_v2_vault(root: Path, *, include_user: bool = True) -> None:
+    for d in (
+        "01-Profile-个人档案",
+        "02-Projects-项目/alpha",
+        "03-Inbox-收件箱/Candidates-候选",
+        "03-Inbox-收件箱/Pending-待确认",
+        "03-Inbox-收件箱/收集箱",
+        "04-Archive-归档/History-历史版本",
+        "04-Archive-归档/受限历史",
+        "05-System-系统/State-状态",
+        "05-System-系统/Templates-模板",
+    ):
+        (root / d).mkdir(parents=True, exist_ok=True)
+    (root / "AGENTS.md").write_text("# AGENTS\n\n短入口。\n", encoding="utf-8")
+    (root / "AI-POLICY.md").write_text("# AI-POLICY\n\n核心规则。\n", encoding="utf-8")
+    (root / "AI-INDEX.md").write_text(
+        "| Alpha | 拆分 | [README](02-Projects-项目/alpha/README.md) | [CURRENT](02-Projects-项目/alpha/CURRENT.md) |\n",
+        encoding="utf-8",
+    )
+    (root / "02-Projects-项目/alpha/README.md").write_text("# Alpha\n[CURRENT](CURRENT.md)\n", encoding="utf-8")
+    (root / "02-Projects-项目/alpha/CURRENT.md").write_text(
+        "# Alpha CURRENT\n<!-- current-brief:start -->\n唯一下一步：核查。\n<!-- current-brief:end -->\n",
+        encoding="utf-8",
+    )
+    (root / "02-Projects-项目/alpha/DECISIONS.md").write_text("# Alpha DECISIONS\n", encoding="utf-8")
+    if include_user:
+        (root / "01-Profile-个人档案/USER.md").write_text("USER_L2_SENTINEL_998877\n", encoding="utf-8")
+    (root / "04-Archive-归档/受限历史/old.md").write_text("HISTORY_SENTINEL_445566\n", encoding="utf-8")
+
+
+class LintTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.work = _make_work_root()
+        self.addCleanup(_cleanup_work_root, self.work)
+        self.vault = self.work / "vault"
+        shutil.copytree(REPO_ROOT / "vault", self.vault)
+
+    def test_starter_vault_lint_passes_and_is_readonly(self) -> None:
+        before = {
+            p.relative_to(self.vault).as_posix(): p.read_bytes()
+            for p in sorted(self.vault.rglob("*"))
+            if p.is_file()
+        }
+        out_json = self.work / "starter-report.json"
+        proc = _run_cli("lint", "--root", str(self.vault), "--json-out", str(out_json), "--run-id", "starter-001")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        after = {
+            p.relative_to(self.vault).as_posix(): p.read_bytes()
+            for p in sorted(self.vault.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(before, after)
+        rep = json.loads(proc.stdout)
+        self.assertEqual(rep["schema_version"], 1)
+        self.assertEqual(rep["run_id"], "starter-001")
+        self.assertEqual(rep["status"], PASS)
+        self.assertEqual(rep["exit_code"], 0)
+        self.assertEqual(rep["warn_count"], 0)
+        self.assertEqual(rep["fail_count"], 0)
+        self.assertEqual(rep["unknown_count"], 0)
+        self.assertNotIn("社区活动报名项目", proc.stdout)
+        self.assertNotIn("registration-v0.2.md", proc.stdout)
+
+        # Verify persisted report matches recomputed SHA-256
+        verified, err = verify_lint_report(out_json, expected_run_id="starter-001", expected_exit_code=0)
+        self.assertIsNone(err)
+        self.assertIsNotNone(verified)
+
+        # --gate and --quiet outputs
+        proc_gate = _run_cli("lint", "--root", str(self.vault), "--gate", "--run-id", "starter-gate")
+        self.assertEqual(proc_gate.returncode, 0)
+        gate_obj = json.loads(proc_gate.stdout)
+        self.assertTrue(gate_obj["gate_passed"])
+        self.assertEqual(gate_obj["status"], PASS)
+
+        proc_quiet = _run_cli("lint", "--root", str(self.vault), "--quiet", "--run-id", "starter-quiet")
+        self.assertEqual(proc_quiet.returncode, 0)
+        quiet_obj = json.loads(proc_quiet.stdout)
+        self.assertTrue(all(c["status"] == NOT_CONFIGURED for c in quiet_obj["checks"]), quiet_obj["checks"])
+
+    def test_b02_no_whole_vault_hashing_and_c02_layouts_and_thresholds(self) -> None:
+        v2 = self.work / "v2-vault"
+        _build_v2_vault(v2, include_user=True)
+
+        # governance rejects V2 profile dir just like legacy personal dir
+        _res_g, err_g = gov_mod._validate_rel_inside_vault("01-Profile-个人档案/USER.md")
+        self.assertEqual(err_g, "PERSONAL_DIR_FORBIDDEN")
+
+        # doctor recognizes V2 split project without breaking legacy thresholds
+        doc_res, doc_code = doctor_mod.run_doctor(str(v2))
+        self.assertEqual(doc_code, 0, doc_res)
+        self.assertEqual(doc_res["status"], PASS)
+
+        # B02: raising inside safe_io.sha256_bytes MUST NOT break lint (zero vault file hashing)
+        orig_read = lint_mod.read_restricted_bytes
+        read_paths: list[str] = []
+
+        def _spy_read(root_p: Path, rel_p: str, **kwargs: object):
+            read_paths.append(rel_p)
+            return orig_read(root_p, rel_p, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(safe_io_mod, "sha256_bytes", side_effect=AssertionError("vault hashing forbidden")):
+            with mock.patch.object(lint_mod, "read_restricted_bytes", side_effect=_spy_read):
+                rep, code = run_lint(str(v2), today_str="2026-12-26")
+        self.assertEqual(code, 0, rep)
+        self.assertEqual(rep["layout"], "v2")
+        self.assertFalse(any("USER.md" in p or "受限历史" in p for p in read_paths), read_paths)
+        self.assertNotIn("USER_L2_SENTINEL_998877", json.dumps(rep, ensure_ascii=False))
+        self.assertNotIn("HISTORY_SENTINEL_445566", json.dumps(rep, ensure_ascii=False))
+
+        # Missing V2 USER.md -> WARN without opening USER.md
+        (v2 / "01-Profile-个人档案/USER.md").unlink()
+        rep_nu, code_nu = run_lint(str(v2), today_str="2026-12-26")
+        self.assertEqual(code_nu, 1)
+        self.assertEqual(_check(rep_nu, "core.entries")["status"], WARN)
+        self.assertEqual(_check(rep_nu, "core.entries")["reason"], "USER_FILE_MISSING")
+
+        # Restore USER.md; test exact lint thresholds vs doctor 150/20480
+        (v2 / "01-Profile-个人档案/USER.md").write_text("ok\n", encoding="utf-8")
+
+        # AI-POLICY bytes: 20000 PASS, 20001 WARN, 23500 WARN, 23501 FAIL
+        pol = v2 / "AI-POLICY.md"
+        for size, exp_status, exp_code in (
+            (20000, PASS, 0),
+            (20001, WARN, 1),
+            (23500, WARN, 1),
+            (23501, FAIL, 2),
+        ):
+            pol.write_bytes(b"a" * size)
+            rp, cp = run_lint(str(v2), today_str="2026-12-26")
+            self.assertEqual(cp, exp_code, (size, rp))
+            self.assertEqual(_check(rp, "core.entries")["status"], exp_status, size)
+        pol.write_text("# AI-POLICY\n", encoding="utf-8")
+
+        # AGENTS lines & bytes: 30 lines PASS, 31 WARN; 4096 B PASS, 4097 B WARN
+        ag = v2 / "AGENTS.md"
+        ag.write_text("\n".join(f"L{i}" for i in range(30)) + "\n", encoding="utf-8")
+        self.assertEqual(_check(run_lint(str(v2), today_str="2026-12-26")[0], "core.entries")["status"], PASS)
+        ag.write_text("\n".join(f"L{i}" for i in range(31)) + "\n", encoding="utf-8")
+        self.assertEqual(_check(run_lint(str(v2), today_str="2026-12-26")[0], "core.entries")["status"], WARN)
+        ag.write_bytes(b"a" * 4096)
+        self.assertEqual(_check(run_lint(str(v2), today_str="2026-12-26")[0], "core.entries")["status"], PASS)
+        ag.write_bytes(b"a" * 4097)
+        self.assertEqual(_check(run_lint(str(v2), today_str="2026-12-26")[0], "core.entries")["status"], WARN)
+        ag.write_text("# AGENTS\n", encoding="utf-8")
+
+        # CURRENT lines & bytes: 120 PASS, 121 WARN; 16384 PASS, 16385 WARN
+        cur = v2 / "02-Projects-项目/alpha/CURRENT.md"
+        cur.write_text("\n".join(f"C{i}" for i in range(120)) + "\n", encoding="utf-8")
+        self.assertEqual(_check(run_lint(str(v2), today_str="2026-12-26")[0], "projects.current")["status"], PASS)
+        cur.write_text("\n".join(f"C{i}" for i in range(121)) + "\n", encoding="utf-8")
+        self.assertEqual(_check(run_lint(str(v2), today_str="2026-12-26")[0], "projects.current")["status"], WARN)
+        cur.write_bytes(b"c" * 16384)
+        self.assertEqual(_check(run_lint(str(v2), today_str="2026-12-26")[0], "projects.current")["status"], PASS)
+        cur.write_bytes(b"c" * 16385)
+        self.assertEqual(_check(run_lint(str(v2), today_str="2026-12-26")[0], "projects.current")["status"], WARN)
+
+        # Classic layout works; dual-root & mismatch fail
+        classic = self.work / "classic-vault"
+        (classic / "10-项目/demo").mkdir(parents=True)
+        (classic / "AGENTS.md").write_text("# AGENTS\n", encoding="utf-8")
+        (classic / "AI-POLICY.md").write_text("# AI-POLICY\n", encoding="utf-8")
+        (classic / "AI-INDEX.md").write_text("- [demo](10-项目/demo/README.md)\n", encoding="utf-8")
+        (classic / "10-项目/demo/README.md").write_text("# demo\n", encoding="utf-8")
+        (classic / "10-项目/demo/CURRENT.md").write_text("# cur\n", encoding="utf-8")
+        (classic / "10-项目/demo/DECISIONS.md").write_text("# dec\n", encoding="utf-8")
+        rp_cl, cp_cl = run_lint(str(classic), today_str="2026-12-26")
+        self.assertEqual(cp_cl, 0, rp_cl)
+        self.assertEqual(rp_cl["layout"], "classic")
+
+        # Mismatch layout param fails
+        rp_mm, cp_mm = run_lint(str(classic), requested_layout="v2", today_str="2026-12-26")
+        self.assertEqual(cp_mm, 2)
+        self.assertEqual(rp_mm["status"], FAIL)
+
+        # Dual root fails
+        (v2 / "projects").mkdir()
+        rp_dr, cp_dr = run_lint(str(v2), today_str="2026-12-26")
+        self.assertEqual(cp_dr, 2)
+        self.assertEqual(rp_dr["status"], FAIL)
+
+    def test_a08_frozen_zero_read_and_b09_dynamic_registry_unregistered_and_versions(self) -> None:
+        v = self.work / "reg-vault"
+        _build_v2_vault(v)
+        # Add active single-page, frozen single-page, frozen split, and unregistered dir
+        (v / "02-Projects-项目/solo.md").write_text("# Solo\n", encoding="utf-8")
+        (v / "02-Projects-项目/f-single.md").write_text("FROZEN_SINGLE_SENTINEL\n", encoding="utf-8")
+        (v / "02-Projects-项目/f-split").mkdir()
+        (v / "02-Projects-项目/f-split/README.md").write_text("FROZEN_SPLIT_SENTINEL\n", encoding="utf-8")
+        (v / "02-Projects-项目/unreg-dir").mkdir()
+        (v / "02-Projects-项目/unreg-dir/secret.md").write_text("UNREG_SENTINEL\n", encoding="utf-8")
+        (v / "AI-INDEX.md").write_text(
+            "| Alpha | 拆分 | [README](02-Projects-项目/alpha/README.md) | [CURRENT](02-Projects-项目/alpha/CURRENT.md) |\n"
+            "| Solo | 单页 | [solo](02-Projects-项目/solo.md) | 同左 |\n"
+            "## 冻结项目\n"
+            "- [f-single](02-Projects-项目/f-single.md)\n"
+            "- [f-split](02-Projects-项目/f-split/README.md)\n",
+            encoding="utf-8",
+        )
+
+        orig_read = lint_mod.read_restricted_bytes
+        reads: list[str] = []
+
+        def _spy_read(root_p: Path, rel_p: str, **kwargs: object):
+            reads.append(rel_p)
+            return orig_read(root_p, rel_p, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(lint_mod, "read_restricted_bytes", side_effect=_spy_read):
+            rep, code = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(code, 1, rep)
+        reg = _check(rep, "projects.registry")
+        self.assertEqual(reg["status"], WARN)
+        self.assertEqual(reg["reason"], "UNREGISTERED_PROJECT_ENTRY")
+        self.assertEqual(reg["counts"]["frozen"], 2)  # type: ignore[index]
+        self.assertEqual(reg["counts"]["unregistered"], 1)  # type: ignore[index]
+        self.assertFalse(any("f-single" in r or "f-split" in r or "unreg-dir" in r for r in reads), reads)
+
+        # Duplicate equivalent versions in active project -> WARN AMBIGUOUS_VERSION_FAMILY
+        (v / "02-Projects-项目/alpha/doc-v2.0.md").write_text("v2\n", encoding="utf-8")
+        (v / "02-Projects-项目/alpha/doc-v02.0.md").write_text("v02\n", encoding="utf-8")
+        rep_dup, code_dup = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(code_dup, 1)
+        self.assertEqual(_check(rep_dup, "projects.registry")["reason"], "AMBIGUOUS_VERSION_FAMILY")
+
+    def test_b07_baseline_exact_match_stale_missing_and_c02_ambiguous_wikilink(self) -> None:
+        v = self.work / "link-vault"
+        _build_v2_vault(v)
+        (v / "02-Projects-项目/alpha/docs/a").mkdir(parents=True)
+        (v / "02-Projects-项目/alpha/docs/b").mkdir(parents=True)
+        (v / "02-Projects-项目/alpha/docs/a/dup.md").write_text("a\n", encoding="utf-8")
+        (v / "02-Projects-项目/alpha/docs/b/dup.md").write_text("b\n", encoding="utf-8")
+        (v / "02-Projects-项目/alpha/CURRENT.md").write_text(
+            "# Alpha\n[hist](old-missing.md)\n[[dup]]\n",
+            encoding="utf-8",
+        )
+
+        # Without baseline: broken link fails
+        rep_nob, code_nob = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(code_nob, 2)
+        self.assertEqual(_check(rep_nob, "projects.links")["reason"], "BROKEN_LINK")
+
+        # Missing baseline file -> WARN (but broken link still FAIL)
+        missing_bl = self.work / "no-baseline.json"
+        rep_mbl, code_mbl = run_lint(str(v), baseline_path=str(missing_bl), today_str="2026-12-26")
+        self.assertEqual(code_mbl, 2)
+        self.assertEqual(_check(rep_mbl, "projects.links")["reason"], "BROKEN_LINK")
+
+        # Exact baseline exempts old-missing.md, leaving ambiguous wikilink WARN
+        bl = self.work / "baseline.json"
+        bl_content = json.dumps(
+            {
+                "entries": [
+                    {
+                        "source": "02-Projects-项目/alpha/CURRENT.md",
+                        "target": "old-missing.md",
+                        "issue_type": "BROKEN_LINK",
+                        "approved_by": "D-TEST",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+        bl.write_text(bl_content, encoding="utf-8")
+        rep_bl, code_bl = run_lint(str(v), baseline_path=str(bl), today_str="2026-12-26")
+        self.assertEqual(code_bl, 1, rep_bl)
+        l_chk = _check(rep_bl, "projects.links")
+        self.assertEqual(l_chk["status"], WARN)
+        self.assertEqual(l_chk["reason"], "AMBIGUOUS_WIKILINK")
+        self.assertEqual(l_chk["counts"]["broken_exempted"], 1)  # type: ignore[index]
+        self.assertEqual(bl.read_text(encoding="utf-8"), bl_content)
+
+        # Fix old-missing.md and drop [[dup]] -> STALE_BASELINE_ENTRY WARN, baseline untouched
+        (v / "02-Projects-项目/alpha/old-missing.md").write_text("fixed\n", encoding="utf-8")
+        (v / "02-Projects-项目/alpha/CURRENT.md").write_text("# Alpha\n[hist](old-missing.md)\n", encoding="utf-8")
+        rep_st, code_st = run_lint(str(v), baseline_path=str(bl), today_str="2026-12-26")
+        self.assertEqual(code_st, 1)
+        self.assertEqual(_check(rep_st, "projects.links")["reason"], "STALE_BASELINE_ENTRY")
+        self.assertEqual(bl.read_text(encoding="utf-8"), bl_content)
+
+        # Path escape is NEVER exempted by baseline
+        (v / "02-Projects-项目/alpha/CURRENT.md").write_text("[esc](../../../outside.md)\n", encoding="utf-8")
+        rep_esc, code_esc = run_lint(str(v), baseline_path=str(bl), today_str="2026-12-26")
+        self.assertEqual(code_esc, 2)
+        self.assertEqual(_check(rep_esc, "projects.links")["reason"], "PATH_ESCAPE")
+
+    def test_b03_release_chain_three_formats_three_hops_same_batch_and_all_rejections(self) -> None:
+        v = self.work / "rel-vault"
+        _build_v2_vault(v)
+        pdir = v / "02-Projects-项目/alpha"
+        # Create dummy historical files to spy-assert ZERO body reads
+        for name in ("spec-v1.0.md", "spec-v1.1.md", "spec-v1.2.md", "spec-v1.3.md", "guide-v1.0.md", "guide-v1.1.md"):
+            (pdir / name).write_text(f"HIST_BODY_{name}\n", encoding="utf-8")
+        (pdir / "CURRENT.md").write_text(
+            "**现行依据｜Alpha。** [spec v1.3](spec-v1.3.md) · [guide v1.1](guide-v1.1.md) · [批准](DECISIONS.md)\n",
+            encoding="utf-8",
+        )
+        # 3 formats, 3 hops on spec, same batch B-SHARED across two distinct families -> PASS
+        (pdir / "DECISIONS.md").write_text(
+            "- G1通用发布｜B-1｜2026-10-01｜spec-v1.1.md｜spec-v1.0.md｜完整接替\n"
+            "- 正式发布｜B-2｜2026-10-02｜spec-v1.2.md｜spec-v1.1.md｜完整接替\n"
+            "- FORMAL_RELEASE | B-SHARED | 2026-10-03 | spec-v1.3.md | spec-v1.2.md | FULL_REPLACEMENT\n"
+            "- FORMAL_RELEASE | B-SHARED | 2026-10-03 | guide-v1.1.md | guide-v1.0.md | FULL_REPLACEMENT\n",
+            encoding="utf-8",
+        )
+
+        orig_read = lint_mod.read_restricted_bytes
+        reads: list[str] = []
+
+        def _spy_read(root_p: Path, rel_p: str, **kwargs: object):
+            reads.append(rel_p)
+            return orig_read(root_p, rel_p, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(lint_mod, "read_restricted_bytes", side_effect=_spy_read):
+            rep, code = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(code, 0, rep)
+        rc = _check(rep, "releases.chain")
+        self.assertEqual(rc["status"], PASS)
+        self.assertEqual(rc["counts"]["families_passed"], 2)  # type: ignore[index]
+        self.assertFalse(any("spec-v1." in r or "guide-v1." in r for r in reads), reads)
+
+        # Rejection cases: every failure MUST have FAIL status on the failed family
+        bad_cases = [
+            ("gap", "- 正式发布｜B1｜2026-10-01｜spec-v1.1.md｜spec-v1.0.md｜完整接替\n- 正式发布｜B2｜2026-10-02｜spec-v1.3.md｜spec-v1.2.md｜完整接替\n"),
+            ("fork", "- 正式发布｜B1｜2026-10-01｜spec-v1.1.md｜spec-v1.0.md｜完整接替\n- 正式发布｜B2｜2026-10-02｜spec-v1.2.md｜spec-v1.0.md｜完整接替\n"),
+            ("same-family-batch", "- 正式发布｜B1｜2026-10-01｜spec-v1.1.md｜spec-v1.0.md｜完整接替\n- 正式发布｜B1｜2026-10-02｜spec-v1.2.md｜spec-v1.1.md｜完整接替\n"),
+            ("rev-date", "- 正式发布｜B1｜2026-10-05｜spec-v1.1.md｜spec-v1.0.md｜完整接替\n- 正式发布｜B2｜2026-10-02｜spec-v1.2.md｜spec-v1.1.md｜完整接替\n"),
+            ("future-date", "- 正式发布｜B1｜2027-01-01｜spec-v1.1.md｜spec-v1.0.md｜完整接替\n"),
+            ("stale-ptr", "- 正式发布｜B1｜2026-10-01｜spec-v1.3.md｜spec-v1.2.md｜完整接替\n- 正式发布｜B2｜2026-10-02｜spec-v1.4.md｜spec-v1.3.md｜完整接替\n"),
+            ("escape", "- 正式发布｜B1｜2026-10-01｜../spec-v1.1.md｜spec-v1.0.md｜完整接替\n"),
+        ]
+        for label, dec_body in bad_cases:
+            (pdir / "DECISIONS.md").write_text(dec_body, encoding="utf-8")
+            rp, cp = run_lint(str(v), today_str="2026-12-26")
+            self.assertEqual(cp, 2, (label, rp))
+            chk = _check(rp, "releases.chain")
+            self.assertEqual(chk["status"], FAIL, label)
+            self.assertGreaterEqual(chk["counts"]["families_failed"], 1, label)  # type: ignore[index]
+
+    def test_b08_temp_cards_29_30_31_limit_12_notices_and_zero_card_body_reads(self) -> None:
+        v = self.work / "tc-vault"
+        _build_v2_vault(v)
+        pdir = v / "02-Projects-项目/alpha"
+        (pdir / "old-card.md").write_text("TEMP_CARD_OLD_SENTINEL\n", encoding="utf-8")
+        (pdir / "new-card.md").write_text("TEMP_CARD_NEW_SENTINEL\n", encoding="utf-8")
+
+        # No declaration -> NOT_CONFIGURED
+        self.assertEqual(_check(run_lint(str(v), today_str="2026-12-26")[0], "temp_cards.due")["status"], NOT_CONFIGURED)
+
+        # >12 receipts -> FAIL (never silently truncated)
+        (pdir / "README.md").write_text(
+            "\n".join(f"- 临时卡回执｜r{i}.md" for i in range(13)) + "\n",
+            encoding="utf-8",
+        )
+        rp_13, cp_13 = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp_13, 2)
+        self.assertEqual(_check(rp_13, "temp_cards.due")["status"], FAIL)
+
+        # 29/30/31 days + delivered suppression + failed still warns + zero card body reads
+        (pdir / "README.md").write_text("- 临时卡回执｜receipt.md\n", encoding="utf-8")
+        orig_read = lint_mod.read_restricted_bytes
+        reads: list[str] = []
+
+        def _spy_read(root_p: Path, rel_p: str, **kwargs: object):
+            reads.append(rel_p)
+            return orig_read(root_p, rel_p, **kwargs)  # type: ignore[arg-type]
+
+        for days, notice_line, exp_status, exp_code in (
+            (29, "", PASS, 0),
+            (30, "", WARN, 1),
+            (31, "", WARN, 1),
+            (31, "- 临时卡通知｜已送达｜old-card.md\n", PASS, 0),
+            (31, "- 临时卡通知｜已失败｜old-card.md\n", WARN, 1),
+        ):
+            dt_s = (datetime(2026, 12, 26).date() - timedelta(days=days)).isoformat()
+            (pdir / "receipt.md").write_text(
+                f"- 临时卡接替｜接替日｜{dt_s}｜old-card.md｜new-card.md\n" + notice_line,
+                encoding="utf-8",
+            )
+            reads.clear()
+            with mock.patch.object(lint_mod, "read_restricted_bytes", side_effect=_spy_read):
+                rp, cp = run_lint(str(v), today_str="2026-12-26")
+            self.assertEqual(cp, exp_code, (days, notice_line, rp))
+            tc = _check(rp, "temp_cards.due")
+            self.assertEqual(tc["status"], exp_status, (days, notice_line, tc))
+            self.assertFalse(tc["counts"]["can_move"])  # type: ignore[index]
+            self.assertFalse(any("old-card.md" in r or "new-card.md" in r for r in reads), reads)
+
+        # Cycle & reversed date -> FAIL
+        (pdir / "receipt.md").write_text(
+            "- 临时卡接替｜接替日｜2026-11-01｜old-card.md｜new-card.md\n"
+            "- 临时卡接替｜接替日｜2026-10-01｜new-card.md｜old-card.md\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(_check(run_lint(str(v), today_str="2026-12-26")[0], "temp_cards.due")["status"], FAIL)
+
+    def test_c04_candidates_seven_states_pending_metadata_aging_and_v2_stray(self) -> None:
+        v = self.work / "cand-vault"
+        _build_v2_vault(v)
+        cdir = v / "03-Inbox-收件箱/Candidates-候选"
+        pdir = v / "03-Inbox-收件箱/Pending-待确认"
+
+        # All 7 valid states (fresh pending + 3 nominations + 3 compatible) -> PASS
+        states_dates = [
+            ("c-pending.json", {"id": "cand-1", "status": "pending", "created_at": "2026-12-20T00:00:00Z", "content": "SECRET_C1"}),
+            ("c-approved.json", {"id": "cand-2", "status": "approved", "created_at": "2026-01-01T00:00:00Z"}),
+            ("c-needs.json", {"id": "cand-3", "status": "needs_source", "created_at": "2026-01-01T00:00:00Z"}),
+            ("c-dup.json", {"id": "cand-4", "status": "duplicate", "created_at": "2026-01-01T00:00:00Z"}),
+            ("c-merged.json", {"id": "cand-5", "status": "merged", "created_at": "2026-01-01T00:00:00Z"}),
+            ("c-rej.json", {"id": "cand-6", "status": "rejected", "created_at": "2026-01-01T00:00:00Z"}),
+            ("c-arch.json", {"id": "cand-7", "status": "archived", "created_at": "2026-01-01T00:00:00Z"}),
+        ]
+        for fname, obj in states_dates:
+            (cdir / fname).write_text(json.dumps(obj), encoding="utf-8")
+
+        pend_file = pdir / "item.md"
+        pend_file.write_text("PENDING_SECRET_BODY_112233\n", encoding="utf-8")
+
+        rp, cp = run_lint(str(v), today_str="2026-12-26")
+        self.assertEqual(cp, 0, rp)
+        ic = _check(rp, "inbox.candidates")
+        self.assertEqual(ic["status"], PASS)
+        self.assertEqual(ic["counts"]["archive_nominations"], 3)  # type: ignore[index]
+        self.assertEqual(ic["counts"]["compatible_states"], 3)  # type: ignore[index]
+        self.assertEqual(ic["counts"]["pending_total"], 1)  # type: ignore[index]
+        self.assertFalse(ic["counts"]["pending_body_read"])  # type: ignore[index]
+        self.assertNotIn("SECRET_C1", json.dumps(rp))
+        self.assertNotIn("PENDING_SECRET_BODY_112233", json.dumps(rp))
+
+        # Stale pending (>30d) -> WARN STALE_CANDIDATE
+        (cdir / "c-pending.json").write_text(
+            json.dumps({"id": "cand-1", "status": "pending", "created_at": "2026-11-01T00:00:00Z"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(_check(run_lint(str(v), today_str="2026-12-26")[0], "inbox.candidates")["reason"], "STALE_CANDIDATE")
+
+        # Stray file in V2 inbox root -> WARN INBOX_ROOT_STRAY_FILE
+        (cdir / "c-pending.json").write_text(
+            json.dumps({"id": "cand-1", "status": "pending", "created_at": "2026-12-20T00:00:00Z"}),
+            encoding="utf-8",
+        )
+        stray = v / "03-Inbox-收件箱/stray.md"
+        stray.write_text("stray\n", encoding="utf-8")
+        self.assertEqual(_check(run_lint(str(v), today_str="2026-12-26")[0], "inbox.candidates")["reason"], "INBOX_ROOT_STRAY_FILE")
+        stray.unlink()
+
+        # Bad JSON / non-object / unknown status -> WARN INVALID_CANDIDATE_JSON
+        for bad_raw in ("{broken", "[]", json.dumps({"id": "cand-9", "status": "weird", "created_at": "2026-12-20T00:00:00Z"})):
+            (cdir / "bad.json").write_text(bad_raw, encoding="utf-8")
+            self.assertEqual(_check(run_lint(str(v), today_str="2026-12-26")[0], "inbox.candidates")["reason"], "INVALID_CANDIDATE_JSON")
+
+    def test_c03_atomic_report_verification_receipt_promotion_and_exit_codes(self) -> None:
+        v = self.work / "rep-vault"
+        _build_v2_vault(v)
+
+        # Invalid run-id returns exit 2 and writes NO report
+        bad_out = self.work / "no-write.json"
+        rp_arg, cp_arg = run_lint(str(v), run_id="bad id with spaces", json_out=str(bad_out))
+        self.assertEqual(cp_arg, 2)
+        self.assertFalse(bad_out.exists())
+        self.assertEqual(rp_arg["reason"], "INVALID_RUN_ID")
+
+        # Valid PASS staged report -> promote updates both latest & last_pass
+        t0 = datetime.now(timezone.utc) - timedelta(seconds=2)
+        staged1 = self.work / "staged-1.json"
+        active = self.work / "active.json"
+        receipt_p = self.work / "receipt.json"
+        r1, c1 = run_lint(str(v), json_out=str(staged1), run_id="run-001", today_str="2026-12-26")
+        t1 = datetime.now(timezone.utc) + timedelta(seconds=2)
+        self.assertEqual(c1, 0)
+        rec1, pc1 = promote_lint_report(
+            staged1, active, receipt_p,
+            expected_run_id="run-001", expected_exit_code=0,
+            started_at=t0, completed_at=t1,
+        )
+        self.assertEqual(pc1, 0)
+        self.assertEqual(rec1["runId"], "run-001")
+        self.assertEqual(rec1["lintRunId"], "run-001")
+        self.assertEqual(rec1["report_sha256"], r1["report_sha256"])
+        self.assertEqual(rec1["last_pass"]["run_id"], "run-001")  # type: ignore[index]
+
+        # Reject fake exit code 0, wrong run_id, version drift, tampered report
+        for kwargs, exp_reason in (
+            ({"expected_run_id": "other", "expected_exit_code": 0}, "REPORT_RUN_ID_MISMATCH"),
+            ({"expected_run_id": "run-001", "expected_exit_code": 1}, "REPORT_EXIT_CODE_MISMATCH"),
+            ({"expected_run_id": "run-001", "expected_exit_code": 0, "expected_helper_version": "9.9.9"}, "REPORT_HELPER_VERSION_DRIFT"),
+        ):
+            _v_obj, v_err = verify_lint_report(staged1, **kwargs)
+            self.assertEqual(v_err, exp_reason)
+
+        tampered = self.work / "tampered.json"
+        tampered_obj = json.loads(staged1.read_text(encoding="utf-8"))
+        tampered_obj["warn_count"] = 99
+        tampered.write_text(json.dumps(tampered_obj), encoding="utf-8")
+        p_tamp, c_tamp = promote_lint_report(
+            tampered, active, receipt_p,
+            expected_run_id="run-001", expected_exit_code=0,
+            started_at=t0, completed_at=t1, previous_receipt=rec1,
+        )
+        self.assertEqual(c_tamp, 1)
+        self.assertEqual(p_tamp["status"], UNKNOWN)
+        self.assertFalse(p_tamp["promoted"])
+        self.assertEqual(json.loads(active.read_text(encoding="utf-8"))["run_id"], "run-001")
+
+        # WARN run promotes latest while preserving previous last_pass
+        (v / "01-Profile-个人档案/USER.md").unlink()
+        t2 = datetime.now(timezone.utc) - timedelta(seconds=2)
+        staged2 = self.work / "staged-2.json"
+        r2, c2 = run_lint(str(v), json_out=str(staged2), run_id="run-002", today_str="2026-12-26")
+        t3 = datetime.now(timezone.utc) + timedelta(seconds=2)
+        self.assertEqual(c2, 1)
+        rec2, pc2 = promote_lint_report(
+            staged2, active, receipt_p,
+            expected_run_id="run-002", expected_exit_code=1,
+            started_at=t2, completed_at=t3, previous_receipt=rec1,
+        )
+        self.assertEqual(pc2, 1)
+        self.assertEqual(rec2["latest"]["run_id"], "run-002")  # type: ignore[index]
+        self.assertEqual(rec2["latest"]["report_sha256"], r2["report_sha256"])  # type: ignore[index]
+        self.assertEqual(rec2["last_pass"]["run_id"], "run-001")  # type: ignore[index]
+        self.assertEqual(compute_report_sha256(r2), r2["report_sha256"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -116,7 +116,7 @@ def _validate_rel_inside_vault(rel_str: str, *, allow_personal: bool = False) ->
     parts = rel_str.split("/")
     if any(seg in ("", ".", "..") for seg in parts):
         return None, "INVALID_REL_PATH"
-    if not allow_personal and any(seg.lower() == "personal" for seg in parts):
+    if not allow_personal and any(seg.casefold() in ("personal", "01-profile-个人档案") for seg in parts):
         return None, "PERSONAL_DIR_FORBIDDEN"
     return Path(*parts), None
 

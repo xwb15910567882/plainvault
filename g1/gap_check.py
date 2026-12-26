@@ -36,8 +36,43 @@ HEAD = re.compile(r"^(?:\*\*现行(?:接力|依据)(?:（[^*\r\n]{1,40}）)?｜|
 LINK = re.compile(r"\[([^\]\r\n]+)\]\((?:<([^<>\r\n]+)>|([^()\r\n]+))\)")
 PROJECT = r"\]\(<?{folder}/([^/\\<>()\r\n]+)/README\.md>?\)"
 ID = re.compile(r"^Sentinel_[A-Za-z0-9_-]{6,100}$")
+COMMUNITY_ID = re.compile(r"D-[0-9]{3,8}")
+V2_ID = re.compile(r"^(?:Sentinel_[A-Za-z0-9_-]{6,100}|D-[0-9]{3,8})$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_READ = 2097152
+
+_LAYOUT_CONFIG: dict[str, tuple[str, re.Pattern[str]]] = {
+    "classic": ("10-项目", ID),
+    "community": ("projects", COMMUNITY_ID),
+    "legacy-public": ("projects", COMMUNITY_ID),
+    "v2": ("02-Projects-项目", V2_ID),
+}
+_ALL_PROJECT_ROOTS = ("10-项目", "projects", "02-Projects-项目")
+
+
+def _normalize_layout(layout: str) -> str:
+    if not isinstance(layout, str):
+        raise ValueError("未知项目布局")
+    low = layout.strip().casefold()
+    if low == "legacy":
+        return "legacy-public"
+    if low in _LAYOUT_CONFIG:
+        return low
+    raise ValueError("未知项目布局")
+
+
+def _check_no_dual_project_roots(v: Path) -> None:
+    targets = {name.casefold() if os.name == "nt" else name for name in _ALL_PROJECT_ROOTS}
+    found: list[str] = []
+    try:
+        with os.scandir(v) as it:
+            for entry in it:
+                key = entry.name.casefold() if os.name == "nt" else entry.name
+                if key in targets:
+                    found.append(entry.name)
+    except OSError:
+        return
+    require(len(found) <= 1, "DUAL_PROJECT_ROOTS: 检测到新旧项目根并存，阻断检查")
 
 
 def parse_iso_date(value: object) -> date:
@@ -281,12 +316,11 @@ def inspect(
 ):
     v = Path(v).resolve(strict=True)
     require(v.is_dir(), "知识库根目录不存在")
+    canon_layout = _normalize_layout(layout)
+    _check_no_dual_project_roots(v)
     read(v / "AI-POLICY.md")
     index = read(v / "AI-INDEX.md")
-    folder, approval_id = {
-        "classic": ("10-项目", ID),
-        "community": ("projects", re.compile(r"D-[0-9]{3,8}")),
-    }[layout]
+    folder, approval_id = _LAYOUT_CONFIG[canon_layout]
     project = re.compile(PROJECT.format(folder=re.escape(folder)))
     names = list(dict.fromkeys(x.replace("%20", " ") for x in project.findall(index)))
     require(len(names) <= 64, "登记项目过多，定向范围待核")
@@ -299,7 +333,7 @@ def inspect(
             and isinstance(previous.get("trusted"), dict),
             "缺可信本机基线，先按明确授权初始化",
         )
-    require(init or previous.get("layout", "classic") == layout, "基线布局不匹配")
+    require(init or _normalize_layout(previous.get("layout", "classic")) == canon_layout, "基线布局不匹配")
     trusted: dict = {} if init else json.loads(json.dumps(previous["trusted"]))
     old_alerts = set() if init else set(previous.get("alerts", []))
     known: set[str] = set() if init else set(previous.get("known", []))
@@ -467,8 +501,8 @@ def inspect(
         "known": sorted(known),
         "alerts": alert_keys,
     }
-    if layout != "classic":
-        state["layout"] = layout
+    if canon_layout != "classic":
+        state["layout"] = canon_layout
     report = {
         "status": "BASELINE" if init else ("WARN" if issues else "CHECKED"),
         "covered": covered,
@@ -501,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--init", action="store_true", help="只读建立首次候选基线（不写文件）")
     a.add_argument("--probe", action="store_true", help="只读查看覆盖范围，不要求基线")
     a.add_argument("--enroll", help="显式补接入曾不适用但现在有可信现行版本的已登记项目")
-    a.add_argument("--layout", choices=("classic", "community"), default="classic")
+    a.add_argument("--layout", choices=("classic", "community", "legacy", "legacy-public", "v2"), default="classic")
     z = a.parse_args(argv)
     try:
         require(sum((z.init, z.probe, bool(z.enroll))) <= 1, "选项互斥")

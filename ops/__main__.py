@@ -13,6 +13,7 @@ from .brief import run_brief_compare, run_brief_confirm, run_brief_show, run_bri
 from .doctor import run_doctor
 from .governance import run_check_skills, run_conflicts, run_init, run_triage_preview
 from .layout import REQUESTED_LAYOUTS
+from .lint import run_lint
 from .locks import run_check_locks
 from .profile import run_read_user
 from .reader import MAX_OUTPUT_BYTES, MAX_SEARCH_HITS, MAX_SNIPPET_CHARS, run_outline, run_read_section, run_search
@@ -166,6 +167,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     cl = sub.add_parser("check-locks", help="Read-only Windows process presence precheck")
     cl.add_argument("--json", action="store_true", help="Emit JSON summary (default output is JSON)")
+
+    lt = sub.add_parser("lint", help="Unified read-only daily vault lint with atomic JSON report")
+    lt.add_argument("--root", required=True, help="Explicit vault root directory")
+    lt.add_argument("--layout", choices=REQUESTED_LAYOUTS, default="auto")
+    lt.add_argument("--legacy-only", action="store_true")
+    lt.add_argument("--gate", action="store_true", help="Emit machine-readable gate summary (only PASS exits 0)")
+    lt.add_argument("--quiet", action="store_true", help="Reduce human-readable passing check details")
+    lt.add_argument("--baseline", help="Optional external historical link baseline JSON")
+    lt.add_argument("--json-out", help="Optional external report JSON output path (atomic verified)")
+    lt.add_argument("--run-id", help="Optional explicit run identifier")
+    lt.add_argument("--today", help="Optional explicit YYYY-MM-DD natural date")
 
     return parser
 
@@ -357,6 +369,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check-locks":
         _ = MAX_BFS_HOPS  # keep module reference explicit
         payload, code = run_check_locks()
+        _emit(payload)
+        return code
+
+    if args.command == "lint":
+        payload, code = run_lint(
+            args.root,
+            requested_layout=args.layout,
+            legacy_only=args.legacy_only,
+            baseline_path=args.baseline,
+            json_out=args.json_out,
+            run_id=args.run_id,
+            today_str=args.today,
+            gate=args.gate,
+            quiet=args.quiet,
+        )
         _emit(payload)
         return code
 

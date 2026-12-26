@@ -205,10 +205,17 @@ def publish(
     root = Path(root).resolve(strict=True)
     check(root.is_dir(), "项目根目录不明")
     check(type(p) is dict, "请求必须是 JSON 对象")
-    layout = p.get("layout", "classic")
-    check(layout in ("classic", "community"), "未知项目布局")
-    community = layout == "community"
-    approval_pattern = re.compile(r"D-[0-9]{3,8}") if community else APPROVAL_ID
+    raw_layout = p.get("layout", "classic")
+    check(isinstance(raw_layout, str), "未知项目布局")
+    layout = "legacy-public" if raw_layout.strip().casefold() == "legacy" else raw_layout.strip().casefold()
+    check(layout in ("classic", "community", "legacy-public", "v2"), "未知项目布局")
+    strict_entry = layout in ("community", "legacy-public", "v2")
+    if layout in ("community", "legacy-public"):
+        approval_pattern = re.compile(r"D-[0-9]{3,8}")
+    elif layout == "v2":
+        approval_pattern = re.compile(r"^(?:Sentinel_[A-Za-z0-9_-]{6,100}|D-[0-9]{3,8})$")
+    else:
+        approval_pattern = APPROVAL_ID
     approval = p.get("approval_id")
     aline = p.get("approval_line")
     af = p.get("approval_file")
@@ -242,7 +249,7 @@ def publish(
         paths[s] = path
         return raw
 
-    check(not community or af == "DECISIONS.md", "社区模板仅使用决策入口")
+    check(not strict_entry or af == "DECISIONS.md", "社区/V2模板仅使用决策入口")
     original = read(af)
     approval_text = txt(original)
     check(approval_text.splitlines().count(aline) == 1, "批准记录不唯一或缺失")
@@ -288,7 +295,7 @@ def publish(
         check(isinstance(a, dict), "入口项格式不明")
         f, kind, idx, before = (a.get(k) for k in ("file", "kind", "family", "before"))
         check(
-            f in ({"CURRENT.md", "README.md", "DECISIONS.md"} if community else ENTRY)
+            f in ({"CURRENT.md", "README.md", "DECISIONS.md"} if strict_entry else ENTRY)
             and f not in all_docpaths
             and isinstance(idx, int)
             and not isinstance(idx, bool)

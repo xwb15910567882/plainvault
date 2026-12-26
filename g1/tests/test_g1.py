@@ -1856,6 +1856,107 @@ class SafetyStaticTests(unittest.TestCase):
         for name in ("nomination.py", "temp_cards.py", "receipt_inspector.py", "gap_check.py", "release_apply.py", "rehearsal.py"):
             self.assertIn(name, readme)
 
+    def test_g1_modules_never_import_ops(self):
+        import ast
+
+        for name in self.MODULES:
+            tree = ast.parse((G1_DIR / name).read_text(encoding="utf-8"), filename=name)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotEqual(alias.name.split(".")[0], "ops", f"{name} imports ops")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertNotEqual(node.module.split(".")[0], "ops", f"{name} imports from ops")
+
+
+class V2LayoutSyncTests(unittest.TestCase):
+    TODAY = date(2027, 1, 10)
+
+    def setUp(self):
+        self.work = WORKDIR / ("v2sync-" + uuid.uuid4().hex[:8])
+        self.work.mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.work, ignore_errors=True)
+
+    def _build_v2_project(self, root_name: str):
+        vault = self.work / root_name
+        pdir = vault / "02-Projects-项目" / "demo-v2"
+        pdir.mkdir(parents=True)
+        (vault / "AI-POLICY.md").write_text("# 虚构规则\n", encoding="utf-8")
+        (vault / "AI-INDEX.md").write_text("[demo-v2](02-Projects-项目/demo-v2/README.md)\n", encoding="utf-8")
+        (pdir / "README.md").write_text("[CURRENT](CURRENT.md)\n", encoding="utf-8")
+        (pdir / "spec-V1.0.md").write_text("---\nversion: V1.0\n---\nv1.0\n", encoding="utf-8")
+        (pdir / "spec-V1.1.md").write_text("---\nversion: V1.1\n---\nv1.1\n", encoding="utf-8")
+        (pdir / "CURRENT.md").write_text(
+            "**现行依据｜demo-v2。** [spec V1.0](spec-V1.0.md) · [批准](DECISIONS.md)\n",
+            encoding="utf-8",
+        )
+        (pdir / "DECISIONS.md").write_text(
+            "# 决策\n- 明确批准 D-042 spec-V1.0.md → spec-V1.1.md\n",
+            encoding="utf-8",
+        )
+        return vault, pdir
+
+    def test_v2_gap_check_guard_state_release_apply_and_dual_root_rejection(self):
+        vault, pdir = self._build_v2_project("v2-ok")
+        state_file = self.work / "v2-state.json"
+
+        # guard_state init + gap_check under layout="v2"
+        out_i, code_i = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-01", init=True, layout="v2")
+        self.assertEqual(code_i, 0, out_i)
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["layout"], "v2")
+
+        # Cross-layout reuse rejected
+        out_cl, code_cl = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-02", layout="classic")
+        self.assertEqual(code_cl, 2)
+        self.assertEqual(out_cl["reason"], "STATE_INVALID")
+        out_cm, code_cm = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-02", layout="community")
+        self.assertEqual(code_cm, 2)
+        self.assertEqual(out_cm["reason"], "STATE_INVALID")
+
+        # release_apply publish under layout="v2"
+        backup_dir = self.work / "v2-bak"
+        backup_dir.mkdir()
+        req = {
+            "layout": "v2",
+            "approval_id": "D-042",
+            "approval_file": "DECISIONS.md",
+            "approval_line": "- 明确批准 D-042 spec-V1.0.md → spec-V1.1.md",
+            "changes": [
+                {"old": "spec-V1.0.md", "new": "spec-V1.1.md", "old_version": "V1.0", "new_version": "V1.1"}
+            ],
+            "anchors": [
+                {
+                    "file": "CURRENT.md",
+                    "kind": "link",
+                    "family": 0,
+                    "before": "**现行依据｜demo-v2。** [spec V1.0](spec-V1.0.md) · [批准](DECISIONS.md)",
+                }
+            ],
+            "expected": {
+                n: hashlib.sha256((pdir / n).read_bytes()).hexdigest()
+                for n in ("DECISIONS.md", "CURRENT.md", "spec-V1.0.md", "spec-V1.1.md")
+            },
+        }
+        res_prev = release_apply.publish(pdir, req, apply=False, today=self.TODAY)
+        self.assertEqual(res_prev["status"], "CHECKED")
+        res_pub = release_apply.publish(pdir, req, apply=True, backup_root=backup_dir, today=self.TODAY)
+        self.assertEqual(res_pub["status"], "PUBLISHED")
+
+        # gap_check verifies V2 release chain advance
+        out_u, code_u = guard_state.run_guard_state(str(vault), str(state_file), "2027-01-10", layout="v2")
+        self.assertEqual(code_u, 0, out_u)
+        self.assertEqual(
+            json.loads(state_file.read_text(encoding="utf-8"))["trusted"]["demo-v2"]["versions"]["./spec-{version}.md"]["version"],
+            "V1.1",
+        )
+
+        # Dual project roots MUST be blocked
+        (vault / "projects").mkdir()
+        with self.assertRaisesRegex(ValueError, "DUAL_PROJECT_ROOTS"):
+            gap_check.inspect(vault, None, today=self.TODAY, init=True, layout="v2")
+
 
 def main() -> int:
     global WORKDIR
