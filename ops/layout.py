@@ -33,6 +33,7 @@ from . import (
     is_reparse_or_link,
     is_unc_or_device_path,
     is_unsupported_windows_path_form,
+    strip_link_target,
     validate_safe_dir,
 )
 
@@ -115,13 +116,18 @@ _FROZEN_HEADING_RE = re.compile(
     r"^(?:已?冻结(?:项目|列表|区)?|frozen(?:\s+projects?)?)$",
     re.IGNORECASE,
 )
-_EXPLICIT_FROZEN_MARKER_RE = re.compile(
-    r"(?:状态|\bstatus)\s*[:：]\s*(?:已?冻结|frozen\b)",
+_PROSE_CLAUSE_RE = re.compile(
+    r"(?:例外|exception|说明|备注|描述|note|description)\s*[:：]\s*[^|；;\n]+",
+    re.IGNORECASE,
+)
+_EXPLICIT_FROZEN_FIELD_RE = re.compile(
+    r"^(?:状态|status)\s*[:：]\s*(?:已?冻结|frozen)$",
     re.IGNORECASE,
 )
 _FROZEN_CELL_RE = re.compile(r"^(?:已?冻结|frozen)$", re.IGNORECASE)
-_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
-_INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_LIST_BULLET_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_SEGMENT_SPLIT_RE = re.compile(r"[|；;，,（()）\[\]【】]+")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 _TABLE_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
 _EXCEPTION_RE = re.compile(r"(?:例外|exception)\s*[:：]\s*([^|；;\n]+)", re.IGNORECASE)
@@ -174,7 +180,8 @@ def layout_user_file(layout: str) -> str | None:
 
 def _is_frozen_heading(title: str) -> bool:
     """Match only agreed frozen-section headings (not general policy headings)."""
-    cleaned = _HEADING_PREFIX_RE.sub("", title.strip())
+    cleaned = re.sub(r"\s+#+$", "", title.strip())
+    cleaned = _HEADING_PREFIX_RE.sub("", cleaned)
     while True:
         stripped = _HEADING_TRAILING_PAREN_RE.sub("", cleaned).strip()
         if stripped == cleaned:
@@ -183,23 +190,63 @@ def _is_frozen_heading(title: str) -> bool:
     return bool(_FROZEN_HEADING_RE.match(cleaned))
 
 
+def _strip_inline_code_spans(text: str) -> str:
+    """Replace balanced equal-length backtick inline code spans with a single space."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] != "`":
+            out.append(text[i])
+            i += 1
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        tick_len = j - i
+        k = j
+        found_end: int | None = None
+        while k < n:
+            if text[k] != "`":
+                k += 1
+                continue
+            m = k
+            while m < n and text[m] == "`":
+                m += 1
+            if m - k == tick_len:
+                found_end = m
+                break
+            k = m
+        if found_end is not None:
+            out.append(" ")
+            i = found_end
+        else:
+            out.append(text[i:j])
+            i = j
+    return "".join(out)
+
+
 def _strip_non_status_spans(text: str) -> str:
-    """Remove inline code, Markdown links, and exception clauses before status matching."""
-    cleaned = _INLINE_CODE_RE.sub(" ", text)
-    cleaned = _MD_LINK_RE.sub(" ", cleaned)
-    cleaned = _EXCEPTION_RE.sub(" ", cleaned)
+    """Remove inline code, Markdown links, and prose/exception clauses before status matching."""
+    cleaned = _strip_inline_code_spans(text)
+    cleaned = _MD_LINK_RE.sub(" ; ", cleaned)
+    cleaned = _PROSE_CLAUSE_RE.sub(" ; ", cleaned)
     return cleaned
 
 
 def _has_explicit_frozen_status(line: str) -> bool:
-    """Check explicit frozen status cells or markers only; never scan URLs/prose/exceptions."""
+    """Check standalone frozen status cells or fields only; never match inside prose/exceptions."""
     if line.startswith("|"):
         for raw_cell in line.strip("|").split("|"):
             cell = _strip_non_status_spans(raw_cell).strip()
-            if _FROZEN_CELL_RE.match(cell) or _EXPLICIT_FROZEN_MARKER_RE.search(cell):
+            if _FROZEN_CELL_RE.match(cell):
+                return True
+            if any(_EXPLICIT_FROZEN_FIELD_RE.match(seg.strip()) for seg in _SEGMENT_SPLIT_RE.split(cell)):
                 return True
         return False
-    return bool(_EXPLICIT_FROZEN_MARKER_RE.search(_strip_non_status_spans(line)))
+    body = _LIST_BULLET_RE.sub("", line)
+    cleaned = _strip_non_status_spans(body)
+    return any(_EXPLICIT_FROZEN_FIELD_RE.match(seg.strip()) for seg in _SEGMENT_SPLIT_RE.split(cleaned))
 
 
 def _is_table_separator_line(line: str) -> bool:
@@ -210,13 +257,7 @@ def _is_table_separator_line(line: str) -> bool:
 
 
 def _clean_index_link(raw_target: str) -> str | None:
-    cleaned = raw_target.strip()
-    if cleaned.startswith("<") and cleaned.endswith(">"):
-        cleaned = cleaned[1:-1].strip()
-    for sep in ("#", "?"):
-        pos = cleaned.find(sep)
-        if pos != -1:
-            cleaned = cleaned[:pos]
+    cleaned = strip_link_target(raw_target)
     if not cleaned or has_control_chars(cleaned):
         return None
     if cleaned.startswith("/") or cleaned.startswith("\\") or "\\" in cleaned or ":" in cleaned:
@@ -224,8 +265,11 @@ def _clean_index_link(raw_target: str) -> str | None:
     decoded = unquote(cleaned)
     if not decoded or has_control_chars(decoded) or "\\" in decoded or ":" in decoded or decoded.startswith("/"):
         return None
-    parts = decoded.split("/")
-    if any(seg in ("", ".", "..") for seg in parts):
+    raw_parts = decoded.split("/")
+    if any(seg in ("", "..") for seg in raw_parts):
+        return None
+    parts = [seg for seg in raw_parts if seg != "."]
+    if not parts:
         return None
     return "/".join(parts)
 
@@ -238,7 +282,8 @@ def _classify_project_link(rel_posix: str) -> tuple[str, str, str, str] | None:
     """
     parts = rel_posix.split("/")
     for root_name, lay in _PROJECT_ROOT_TO_LAYOUT:
-        if parts[0] != root_name:
+        root_match = (parts[0].casefold() == root_name.casefold()) if os.name == "nt" else (parts[0] == root_name)
+        if not root_match:
             continue
         if len(parts) == 3 and parts[2].casefold() == "readme.md":
             return lay, parts[1], "split_entry", rel_posix
@@ -289,9 +334,11 @@ def parse_index_projects(
             continue
         m_fence = _FENCE_OPEN_RE.match(line)
         if m_fence:
-            marker = m_fence.group(1)
-            active_fence = (marker[0], len(marker))
-            continue
+            marker, info = m_fence.group(1), m_fence.group(2)
+            # CommonMark §4.5: backtick fence info strings cannot contain backticks.
+            if marker[0] != "`" or "`" not in info:
+                active_fence = (marker[0], len(marker))
+                continue
 
         m_head = _HEADING_RE.match(line)
         if m_head:
@@ -306,15 +353,21 @@ def parse_index_projects(
         if _is_table_separator_line(line):
             continue
 
-        scan_line = _INLINE_CODE_RE.sub(" ", line)
+        scan_line = _strip_inline_code_spans(line)
         matched_links: list[tuple[str, str, str, str, str]] = []
+        rejected_raw_links: list[str] = []
+        unmatched_status_links: list[str] = []
         for m_link in _MD_LINK_RE.finditer(scan_line):
             link_label = m_link.group(1).strip()
-            rel_posix = _clean_index_link(m_link.group(2))
+            raw_target = m_link.group(2)
+            rel_posix = _clean_index_link(raw_target)
             if rel_posix is None:
+                rejected_raw_links.append(raw_target.strip())
                 continue
             classified = _classify_project_link(rel_posix)
             if classified is None:
+                if rel_posix.rsplit("/", 1)[-1].casefold() == "current.md":
+                    unmatched_status_links.append(rel_posix)
                 continue
             link_layout, slug, role, norm_rel = classified
             matched_links.append((link_layout, slug, role, norm_rel, link_label))
@@ -343,6 +396,20 @@ def parse_index_projects(
         entry_links = [item for item in matched_links if item[2] in ("split_entry", "single_entry")]
         status_links = [item for item in matched_links if item[2] == "status_link"]
         if not entry_links:
+            continue
+
+        if rejected_raw_links or unmatched_status_links:
+            bad_targets = sorted(set(rejected_raw_links + unmatched_status_links))
+            for _e_lay, e_slug, _e_role, e_rel, _e_label in entry_links:
+                _mark_conflict(
+                    e_slug,
+                    {
+                        "code": "INDEX_REGISTRATION_CONFLICT",
+                        "id": e_slug,
+                        "detail": "invalid_or_rejected_link_on_registration_row",
+                        "entries": sorted({e_rel, *bad_targets}),
+                    },
+                )
             continue
 
         status_by_slug: dict[str, str] = {}

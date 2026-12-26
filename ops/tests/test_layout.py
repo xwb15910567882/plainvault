@@ -401,6 +401,114 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(res_empty["projects"], [])
         self.assertFalse(any(d["code"] == "INDEX_MISSING" for d in res_empty["diagnostics"]))
 
+    def test_atx_closing_hashes_and_standalone_status_field(self) -> None:
+        # Codex review #2 §3.1: closing ATX hashes on frozen heading
+        v_hash = self.work / "frozen-atx-hash"
+        (v_hash / "projects").mkdir(parents=True)
+        (v_hash / "AI-INDEX.md").write_text(
+            "## 冻结项目 ##\n"
+            "[p](projects/p.md)\n"
+            "### 子组 ###\n"
+            "- [p2](projects/p2.md)\n"
+            "## 活跃项目 ##\n"
+            "- [q](projects/q.md)\n"
+            "## 6. 冻结项目与例外声明约定 ##\n"
+            "- [r](projects/r.md)\n",
+            encoding="utf-8",
+        )
+        res_hash = detect_layout(str(v_hash))
+        self.assertEqual(res_hash["status"], PASS)
+        self.assertEqual(res_hash["reason"], "OK")
+        self.assertTrue(res_hash["entry_ready"])
+        self.assertEqual(
+            {p["id"]: p["status"] for p in res_hash["projects"]},
+            {"p": "frozen", "p2": "frozen", "q": "active", "r": "active"},
+        )
+
+        # Codex review #2 §3.1: prose containing `状态: 冻结` must stay active; standalone field stays frozen
+        v_prose = self.work / "status-in-prose"
+        (v_prose / "projects").mkdir(parents=True)
+        (v_prose / "AI-INDEX.md").write_text(
+            "[p](projects/p.md) 说明：历史状态: 冻结\n"
+            "[p2](projects/p2.md) 历史状态: 冻结\n"
+            "| 项 | 单页 | [p3](projects/p3.md) | 活跃 | 历史备忘（冻结） |\n"
+            "[f1](projects/f1.md) 说明：旧案；状态: 冻结\n",
+            encoding="utf-8",
+        )
+        res_prose = detect_layout(str(v_prose))
+        self.assertEqual(res_prose["status"], PASS)
+        self.assertTrue(res_prose["entry_ready"])
+        self.assertEqual(
+            {p["id"]: p["status"] for p in res_prose["projects"]},
+            {"p": "active", "p2": "active", "p3": "active", "f1": "frozen"},
+        )
+
+    def test_multi_backtick_inline_code_spans(self) -> None:
+        # Codex review #2 §3.2: equal-length multi-backtick inline code must be skipped
+        v_empty = self.work / "double-backtick-only"
+        (v_empty / "projects").mkdir(parents=True)
+        (v_empty / "AI-INDEX.md").write_text("``[p](projects/p.md)``\n", encoding="utf-8")
+        res_empty = detect_layout(str(v_empty))
+        self.assertEqual(res_empty["status"], PASS)
+        self.assertEqual(res_empty["reason"], "OK")
+        self.assertTrue(res_empty["entry_ready"])
+        self.assertEqual(res_empty["projects"], [])
+
+        mixed = (
+            "``[fake](projects/fake.md)`` [real](projects/real.md)\n"
+            "```[fake2](projects/fake2.md)``` [real2](projects/real2.md)\n"
+        )
+        ps, ds = parse_index_projects(mixed, LAYOUT_LEGACY)
+        self.assertEqual(ds, [])
+        self.assertEqual([p["id"] for p in ps], ["real", "real2"])
+
+    def test_dot_slash_windows_case_and_rejected_status_links(self) -> None:
+        # Codex review #2 §3.3: leading ./ cross-layout status link must fail even with explicit flags
+        v_cross = self.work / "dot-slash-cross"
+        (v_cross / "projects").mkdir(parents=True)
+        (v_cross / "AI-INDEX.md").write_text(
+            "[p](projects/p/README.md) [状态](./10-项目/p/CURRENT.md)\n",
+            encoding="utf-8",
+        )
+        for kwargs in ({}, {"requested": "legacy"}, {"legacy_only": True}):
+            res = detect_layout(str(v_cross), **kwargs)
+            self.assertEqual(res["status"], FAIL, kwargs)
+            self.assertEqual(res["reason"], "INDEX_LAYOUT_MISMATCH", kwargs)
+            self.assertFalse(res["entry_ready"])
+            self.assertEqual(res["projects"], [])
+
+        # Codex review #2 §3.3: ./ wrong-slug, Windows-case wrong-slug, and rejected escape/backslash links
+        bad_cases = (
+            ("dot-slash-wrong-slug", "[p](projects/p/README.md) [状态](./projects/q/CURRENT.md)\n"),
+            ("case-wrong-slug", "[p](projects/p/README.md) [状态](Projects/q/CURRENT.md)\n"),
+            ("escape-status", "[p](projects/p/README.md) [状态](../10-项目/p/CURRENT.md)\n"),
+            ("backslash-status", r"[p](projects/p/README.md) [状态](projects\q\CURRENT.md)" + "\n"),
+        )
+        for cname, content in bad_cases:
+            v = self.work / cname
+            (v / "projects").mkdir(parents=True)
+            (v / "AI-INDEX.md").write_text(content, encoding="utf-8")
+            res = detect_layout(str(v))
+            self.assertEqual(res["status"], FAIL, cname)
+            self.assertEqual(res["reason"], "INDEX_REGISTRATION_CONFLICT", cname)
+            self.assertFalse(res["entry_ready"], cname)
+            self.assertEqual(res["projects"], [], cname)
+
+        # Adjacent positive cases: same-project ./ status link and ./ entry link
+        for pname, content in (
+            ("dot-slash-ok-status", "[p](projects/p/README.md) [状态](./projects/p/CURRENT.md)\n"),
+            ("dot-slash-ok-both", "[p](./projects/p/README.md) [状态](./projects/p/CURRENT.md)\n"),
+        ):
+            v = self.work / pname
+            (v / "projects").mkdir(parents=True)
+            (v / "AI-INDEX.md").write_text(content, encoding="utf-8")
+            res = detect_layout(str(v))
+            self.assertEqual(res["status"], PASS, pname)
+            self.assertEqual(res["reason"], "OK", pname)
+            self.assertTrue(res["entry_ready"], pname)
+            self.assertEqual(len(res["projects"]), 1, pname)
+            self.assertEqual(res["projects"][0]["current"], "projects/p/CURRENT.md", pname)
+
 
 if __name__ == "__main__":
     unittest.main()
