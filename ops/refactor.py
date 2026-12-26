@@ -898,14 +898,20 @@ def _build_plan_core(
             if dest_abs.exists() or is_reparse_or_link(dest_abs):
                 conflicts.append({"code": "DESTINATION_ALREADY_EXISTS", "old_rel": old_rel, "new_rel": new_rel})
 
-    for old_d in retirable_dirs_set:
-        if old_d.casefold() in legacy_keys:
-            mapped_d = map_legacy_rel_to_v2(old_d, src_layout)
-            if mapped_d.casefold() != old_d.casefold():
-                post_dirs_folded.add(mapped_d.casefold())
-        else:
-            mapped_d = map_legacy_rel_to_v2(old_d, src_layout)
-            post_dirs_folded.add(mapped_d.casefold())
+    # Only mapped empty dirs are candidates to be materialized on demand when referenced by active links.
+    mapped_empty_dirs: dict[str, str] = {}
+    for old_d in sorted(retirable_dirs_set):
+        if _is_hidden_rel_path(old_d):
+            continue
+        mapped_d = map_legacy_rel_to_v2(old_d, src_layout)
+        mapped_cf = mapped_d.casefold()
+        if mapped_cf in post_dirs_folded:
+            continue
+        if old_d.casefold() in legacy_keys and mapped_cf == old_d.casefold():
+            continue
+        mapped_empty_dirs[mapped_cf] = mapped_d
+
+    required_link_dirs: set[str] = set()
 
     def _dir_mapper(rel_dir: str) -> str:
         return map_legacy_rel_to_v2(rel_dir, src_layout)
@@ -992,6 +998,36 @@ def _build_plan_core(
                     new_t_cf = new_t.casefold()
                     if new_t_cf in post_files_folded or new_t_cf in post_dirs_folded:
                         continue
+                    # §3.5: empty directory target referenced by an active link must be materialized explicitly.
+                    if new_t_cf in mapped_empty_dirs:
+                        target_ldir = mapped_empty_dirs[new_t_cf]
+                        ldir_abs, ldir_err = _safe_rel_path(root, target_ldir)
+                        if ldir_err is not None or ldir_abs is None:
+                            conflicts.append({
+                                "code": ldir_err or "UNSAFE_LINK_DETECTED",
+                                "source": old_rel,
+                                "old_target": old_t,
+                                "new_target": new_t,
+                            })
+                            continue
+                        if len(str(ldir_abs)) > max_path_len:
+                            conflicts.append({
+                                "code": "PATH_TOO_LONG",
+                                "old_rel": old_rel,
+                                "new_rel": target_ldir,
+                            })
+                            continue
+                        if ldir_abs.exists() or is_reparse_or_link(ldir_abs):
+                            lst, lst_err = _stat_no_follow(ldir_abs)
+                            if lst_err is not None or lst is None or not stat.S_ISDIR(lst.st_mode):
+                                conflicts.append({
+                                    "code": "DESTINATION_ALREADY_EXISTS",
+                                    "old_rel": old_rel,
+                                    "new_rel": target_ldir,
+                                })
+                                continue
+                        required_link_dirs.add(target_ldir)
+                        continue
                     # Unmoved non-legacy path that exists on disk.
                     top_seg = new_t.split("/", 1)[0].casefold()
                     if top_seg not in legacy_keys:
@@ -1044,6 +1080,7 @@ def _build_plan_core(
         "conflicts": conflicts,
         "apply_ready": apply_ready,
         "required_v2_roots": sorted(V2_ROOTS.values()),
+        "required_link_dirs": sorted(required_link_dirs),
     }
     return core, None, rewrite_payloads
 
@@ -1056,6 +1093,7 @@ def _plan_drift_key(core: dict[str, object]) -> dict[str, object]:
         "legacy_roots": core.get("legacy_roots"),
         "legacy_roots_blocked": core.get("legacy_roots_blocked"),
         "retirable_dirs": core.get("retirable_dirs"),
+        "required_link_dirs": core.get("required_link_dirs"),
         "ignored_hidden_dirs": core.get("ignored_hidden_dirs"),
         "moves": core.get("moves"),
         "rewrites": core.get("rewrites"),
@@ -1256,6 +1294,19 @@ def _verify_batch_evidence(
         if r_err is not None or raw is None or sha256_bytes(raw) != str(ract["after_sha256"]):
             return (r_err if r_err == "UNSAFE_LINK_DETECTED" else "CONTENT_HASH_MISMATCH"), {"target_rel": target_rel}
 
+    # §3.5: verify every empty directory required by rewritten active links actually exists on disk.
+    for req_ldir in plan.get("required_link_dirs", []):  # type: ignore[union-attr]
+        if not isinstance(req_ldir, str):
+            return "REQUIRED_LINK_DIR_MISSING", {}
+        ld_fp, ld_err = _safe_rel_path(root, req_ldir)
+        if ld_err is not None or ld_fp is None:
+            return ld_err or "UNSAFE_LINK_DETECTED", {"dir": req_ldir}
+        ld_st, lds_err = _stat_no_follow(ld_fp)
+        if lds_err == "FILE_MISSING":
+            return "REQUIRED_LINK_DIR_MISSING", {"dir": req_ldir}
+        if lds_err is not None or ld_st is None or not stat.S_ISDIR(ld_st.st_mode):
+            return lds_err or "REQUIRED_LINK_DIR_MISSING", {"dir": req_ldir}
+
     return None, {}
 
 
@@ -1439,6 +1490,7 @@ def run_refactor_tree(
             "legacy_roots": plan["legacy_roots"],
             "legacy_roots_blocked": plan["legacy_roots_blocked"],
             "retirable_dirs": plan["retirable_dirs"],
+            "required_link_dirs": plan["required_link_dirs"],
         }, exit_code_for(PASS)
 
     # All non-dry-run modes require an explicit approved plan and SHA-256.
@@ -1554,8 +1606,16 @@ def run_refactor_tree(
                 except OSError:
                     journal["retired_legacy_dirs"] = retired_done
                     journal["updated_at"] = _utc_now_iso()
-                    _save_journal(journal_path, journal)
-                    return _fail("LEGACY_ROOT_RMDIR_FAILED", retired_count=len(retired_done), migration_complete=False)
+                    rm_j_ok, rm_j_err = _save_journal(journal_path, journal)
+                    extra_rm: dict[str, object] = {
+                        "retired_count": len(retired_done),
+                        "migration_complete": False,
+                        "phase": str(journal.get("phase", "")),
+                        "journal_saved": rm_j_ok,
+                    }
+                    if not rm_j_ok:
+                        extra_rm["journal_error"] = rm_j_err
+                    return _fail("LEGACY_ROOT_RMDIR_FAILED", **extra_rm)
                 journal["retired_legacy_dirs"] = list(retired_done)
                 journal["updated_at"] = _utc_now_iso()
                 step_ok, step_err = _save_journal(journal_path, journal)
@@ -1686,10 +1746,17 @@ def run_refactor_tree(
         if not j_ok:
             return _fail(j_err or "JOURNAL_WRITE_FAILED")
 
-        # Step 2: Ensure V2 required top-level roots exist and track newly created dirs.
+        # Step 2: Ensure V2 required top-level roots and link-referenced empty dirs exist and track them.
         created_dirs: list[str] = []
         for req_dir in plan.get("required_v2_roots", []):  # type: ignore[union-attr]
             d_err = _ensure_dir_tracked(root, str(req_dir), created_dirs)
+            if d_err is not None:
+                journal["created_dirs"] = created_dirs
+                journal["phase"] = "FAILED_PARTIAL"
+                _save_journal(journal_path, journal)
+                return _fail(d_err)
+        for req_ldir in plan.get("required_link_dirs", []):  # type: ignore[union-attr]
+            d_err = _ensure_dir_tracked(root, str(req_ldir), created_dirs)
             if d_err is not None:
                 journal["created_dirs"] = created_dirs
                 journal["phase"] = "FAILED_PARTIAL"
@@ -1945,6 +2012,7 @@ def run_refactor_tree(
         return _fail(j_err or "JOURNAL_INVALID", lock_precheck=lock_payload)
     if not _plan_journal_actions_match(plan, journal):
         return _fail("JOURNAL_PLAN_ACTION_MISMATCH", lock_precheck=lock_payload)
+    orig_journal_phase = str(journal.get("phase", ""))
 
     batch_bdir, bb_err = _safe_existing_backup_dir(backup_dir, batch_id)
     if bb_err is not None or batch_bdir is None:
@@ -2065,8 +2133,12 @@ def run_refactor_tree(
 
         old_exists = old_fp.exists() or is_reparse_or_link(old_fp)
         new_exists = new_fp.exists() or is_reparse_or_link(new_fp)
+        allow_old_reoccupy = (st_name == "INTENT_MOVE") or (orig_journal_phase == "ROLLBACK_IN_PROGRESS")
         if not old_exists and not new_exists:
             preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "BOTH_PATHS_MISSING"})
+            continue
+        if old_exists and not allow_old_reoccupy:
+            preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "OLD_PATH_REOCCUPIED_CONFLICT"})
             continue
         if old_exists and new_exists:
             o_raw, o_rerr = _read_regular_single_bytes(old_fp)
@@ -2091,21 +2163,29 @@ def run_refactor_tree(
             preflight_conflicts.append({"kind": "move", "old_rel": old_rel, "new_rel": new_rel, "backup_rel": bak_rel, "reason": "NEW_PATH_THIRD_PARTY_MODIFIED"})
 
     if preflight_conflicts:
-        journal["phase"] = "ROLLBACK_BLOCKED_CONFLICTS"
+        persisted_phase = orig_journal_phase
+        attempted_phase = "ROLLBACK_BLOCKED_CONFLICTS"
+        journal["phase"] = attempted_phase
         journal["lock_precheck"] = lock_payload
         journal["updated_at"] = _utc_now_iso()
-        _save_journal(journal_path, journal)
-        return _fail(
-            "ROLLBACK_CONFLICTS_FROZEN",
-            mode="rollback",
-            batch_id=batch_id,
-            phase="ROLLBACK_BLOCKED_CONFLICTS",
-            reverted_moves=0,
-            reverted_rewrites=0,
-            removed_dirs_count=0,
-            frozen_conflicts=preflight_conflicts,
-            lock_precheck=lock_payload,
-        )
+        blk_ok, blk_err = _save_journal(journal_path, journal)
+        actual_persisted = attempted_phase if blk_ok else persisted_phase
+        extra_blk: dict[str, object] = {
+            "mode": "rollback",
+            "batch_id": batch_id,
+            "phase": actual_persisted,
+            "attempted_phase": attempted_phase,
+            "persisted_phase": actual_persisted,
+            "journal_saved": blk_ok,
+            "reverted_moves": 0,
+            "reverted_rewrites": 0,
+            "removed_dirs_count": 0,
+            "frozen_conflicts": preflight_conflicts,
+            "lock_precheck": lock_payload,
+        }
+        if not blk_ok:
+            extra_blk["journal_error"] = blk_err
+        return _fail("ROLLBACK_CONFLICTS_FROZEN", **extra_blk)
 
     # Phase 2: Execute rollback (persist ROLLBACK_IN_PROGRESS before ANY vault mutation).
     journal["phase"] = "ROLLBACK_IN_PROGRESS"
@@ -2184,6 +2264,9 @@ def run_refactor_tree(
 
         old_exists = old_fp.exists() or is_reparse_or_link(old_fp)
         new_exists = new_fp.exists() or is_reparse_or_link(new_fp)
+        allow_old_reoccupy = (st_name == "INTENT_MOVE") or (orig_journal_phase == "ROLLBACK_IN_PROGRESS")
+        if old_exists and not allow_old_reoccupy:
+            return _fail("ROLLBACK_INTERRUPTED_MANUAL_REVIEW", detail="OLD_PATH_REOCCUPIED_CONFLICT", old_rel=old_rel, lock_precheck=lock_payload)
         if old_exists and new_exists:
             o_raw, o_rerr = _read_regular_single_bytes(old_fp)
             n_raw, n_rerr = _read_regular_single_bytes(new_fp)
