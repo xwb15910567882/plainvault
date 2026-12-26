@@ -38,3 +38,8 @@
 
 - 知识库协同与轻量接力：[knowledge-system-workflow](../skills/knowledge-system-workflow/SKILL.md)
 - 既有项目治理优化：[project-governance-workflow](../skills/project-governance-workflow/SKILL.md)
+
+## 6. 冻结项目与例外声明约定
+
+- **冻结项目**：后续如需冻结某项目，须在本索引单设 `## 冻结项目` 小节或在对应行显式标注 `状态: 冻结`；检查工具仅核登记元数据，**不读取冻结项目正文、不报不适用缺件、不强拆**。解冻须经用户明确决定。
+- **活跃单页与例外**：`季度共读计划` 属于**活跃单页项目**，不得误判为冻结；项目确有特殊结构时，在索引同行用 `例外：<说明>` 显式声明。

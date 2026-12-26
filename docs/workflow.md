@@ -110,20 +110,20 @@ python -B -m ops triage-preview --root vault --target-dir projects/community/dra
    - 缺设备状态或对端接收证据 -> 标 `UNKNOWN`。
    - 无法确认 `CURRENT.md` 是否为最新 -> 标 `CURRENT_UNVERIFIED`。
    - 指针与实际版本或决策记录冲突 -> 标 `POINTER_MISMATCH`，暂停受影响写入。
-   - 本地已保存回读但未同步/未发布到远端 -> 标 `CLOUD_PENDING`。
+   - 本地已保存回读但缺少跨设备实测回执 -> 标 `UNKNOWN`（不再要求例行维护执行单镜像）。
    - 缺少本地读写权限或外部入口不可达 -> 标 `MANUAL_CONTEXT`。
 
 ### 6.2 最小人工交接包（当新助手无完整本地权限时）
 
-若新助手无法直接读取全部目录，只向其提供以下最小上下文（不含 L3 凭据）：
+若新助手无法直接读取全部目录，只向其提供以下脱敏最小上下文（不含 L3 凭据、私人盘符或未授权 L2 原文）：
 
 ```text
 运行环境与权限：<只读 / 可写草稿 / 无本地访问（MANUAL_CONTEXT）>
-目标项目相对入口：<如 vault/projects/community/CURRENT.md>
-现行生效版本：<如 docs/registration-v0.2.md>
-本轮已完成：<已回读的改动>
+目标项目相对入口与版本/指纹：<如 vault/projects/community/CURRENT.md，v0.2>
+时点与缺件说明：<最后更新日期；缺失入口清单>
+本轮已完成与依据：<已回读的改动>
 唯一下一步：<明确动作与写入边界>
-阻塞与未知项：<缺失路径、UNKNOWN、CLOUD_PENDING 等>
+阻塞与未知项：<缺失路径、UNKNOWN、CURRENT_UNVERIFIED 等>
 ```
 
 ### 6.3 配套技能使用与加载边界
@@ -168,12 +168,12 @@ python -B -m ops triage-preview --root vault --target-dir projects/community/dra
   - 独立备份与恢复 SHA-256 对账：[recovery.md](recovery.md)
   - 换聊提示词、库外持久工作接续、固定文件名项目手工接替与五类隐私演练：[handoff.md](handoff.md)
   - 个人信息逐项人工复核改动单模板：[personal-change.md](../vault/templates/personal-change.md)（不触发自动写入）
-- **跨平台 `current-brief` 镜像管理（推荐）**：
-  - 与保留兼容的旧入口 `python -IB offline/offline.py brief` 不同，`python -B -m ops brief` 强制使用库内相对 `source_path`，并在所有显式路径（含 `--current`）首次文件访问前执行词法预检。镜像目录（`--out-dir`）须已存在且与 `--root` 无包含或重叠关系；确认记录（`--record`）的父目录须已存在且记录文件本身须位于 `--root` 之外（允许放在与库同级的外部目录）：
+- **跨平台 `current-brief` 镜像管理（显式可选兼容，非日常必需）**：
+  - 日常优先本地直读 `CURRENT.md`；仅在无本地直读权限或显式需要离线镜像时使用。与保留兼容的旧入口 `python -IB offline/offline.py brief` 不同，`python -B -m ops brief` 强制使用库内相对 `source_path`，并在所有显式路径（含 `--current`）首次文件访问前执行词法预检。镜像目录（`--out-dir`）须已存在且与 `--root` 无包含或重叠关系；确认记录（`--record`）的父目录须已存在且记录文件本身须位于 `--root` 之外（允许放在与库同级的外部目录）：
     - 本地查看：`python -B -m ops brief show --root vault --current projects/community/CURRENT.md`
     - 生成镜像：`python -B -m ops brief sync --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`（独占硬链接原子新建，同版同内容免写，冲突拒绝覆盖，文件系统不支持独占发布时明确失败不回退覆盖；保留旧版镜像不自动归档）
     - 只读比对：`python -B -m ops brief compare --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录>`
     - 本地声明：`python -B -m ops brief confirm --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录> --revision <64位大写摘要> --record <库外确认记录.json>`（**仅允许新建**；相同声明免写，既有异内容或指向镜像一律拒绝；仅本地人工声明，不联网、不证明云端一致）
   - **发布后回读语义与隐私边界**：若返回 `PUBLISHED_READBACK_UNVERIFIED`（`published: true`、`readback_verified: false`），表示文件已落盘但回读未核实，请人工核对现场。内置私人路径守卫仅拦截明显主机盘符、UNC、家目录及私人配置目录段，**不等于自动脱敏保证**；分享前仍须人工核验相对项目名与正文内容。
-- **统一限制**：工具入口见 [使用说明](../README.md)。同步客户端、真实备份服务、云端自动上传和自动采集钩子均未集成。
+- **统一限制**：工具入口见 [使用说明](../README.md)。同步客户端、真实备份服务、云端自动上传、后台自动采集钩子和**默认客户端 Hooks**（A8 试点未通过不部署结论）均未集成。后台维护与 Agent 脚本不依赖运行中的图形客户端 CLI；不预装分词 `.dll`、向量库或常驻文件监视器；`.base` 等视图文件仅限用户前台自用，不作权威状态源。
 - **未核实范围**：本入口包尚未在真实外部多客户端（如不同桌面端/移动端同步客户端）、真实 Kopia 备份介质或公开远端环境中执行端到端验收；当前主验收环境为 Windows + Python 3.12+。
