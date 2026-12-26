@@ -62,6 +62,16 @@ CREATE TABLE IF NOT EXISTS review_decision(
 """
 
 
+EXCLUDED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS desktop_excluded(
+ provider TEXT NOT NULL, thread TEXT NOT NULL, message_id TEXT NOT NULL,
+ fingerprint TEXT NOT NULL, reason TEXT NOT NULL CHECK(reason IN ('privacy','length','selector')),
+ state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','recovered','dismissed')),
+ PRIMARY KEY(provider,thread,message_id,fingerprint)
+);
+"""
+
+
 class CloseoutError(ValueError):
     """Raised when closeout preconditions, bookmarks, or inputs fail validation."""
 
@@ -207,6 +217,7 @@ def run(
     *,
     precheck: Callable[[str], bool] = lambda text: True,
     batch: bool = False,
+    capture_excluded: bool = False,
     allowed_root: str | os.PathLike[str] | None = None,
 ) -> Outcome:
     """Accept verified original user rows only. Commit proposals and bookmark atomically."""
@@ -229,6 +240,17 @@ def run(
         if len(positions) != 1:
             raise CloseoutError("STALE_BOOKMARK")
         new = rows[positions[0] + 1 :]
+        if capture_excluded:
+            # Do not use executescript here: it implicitly commits the bookmark transaction.
+            cx.execute(EXCLUDED_SCHEMA)
+
+        def excluded(mid, text, reason):
+            if capture_excluded:
+                cx.execute(
+                    "INSERT OR IGNORE INTO desktop_excluded(provider,thread,message_id,fingerprint,reason) VALUES(?,?,?,?,?)",
+                    (provider, thread, mid, _fp(text), reason),
+                )
+
         blocked = added = 0
         items: list[tuple[str, str]] = []
         for mid, text in new:
@@ -236,6 +258,7 @@ def run(
                 continue
             if len(text) > MAX_SAFE_TEXT_LEN or SENSITIVE.search(text) or not precheck(text):
                 blocked += 1
+                excluded(mid, text, "length" if len(text) > MAX_SAFE_TEXT_LEN else "privacy")
                 continue
             items.append((mid, text))
         decisions = select([t for _, t in items]) if batch and items else [select(t) for _, t in items]
@@ -243,6 +266,7 @@ def run(
             raise CloseoutError("INVALID_REVIEW_BATCH")
         for (mid, text), decision in zip(items, decisions):
             if decision is None:
+                excluded(mid, text, "selector")
                 continue
             if decision not in ("待确认", "待核"):
                 raise CloseoutError("UNSUPPORTED_REVIEW_DECISION")
@@ -281,6 +305,7 @@ def process_incremental(
     smart_resume: bool = True,
     precheck: Callable[[str], bool] = p3_safe,
     batch: bool = True,
+    capture_excluded: bool = False,
     allowed_root: str | os.PathLike[str] | None = None,
 ) -> ScreenSummary:
     """Screen one explicitly selected session incrementally using smart-resume and privacy gates."""
@@ -336,6 +361,7 @@ def process_incremental(
         select,
         precheck=precheck,
         batch=batch,
+        capture_excluded=capture_excluded,
         allowed_root=allowed_root,
     )
     return ScreenSummary(

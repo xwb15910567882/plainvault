@@ -193,12 +193,12 @@ def _dsh(thread_id: str, text: str) -> list[tuple[str, str]]:
     return out
 
 
-def parse(provider: str, thread_id: str, data: bytes) -> list[tuple[str, str]]:
+def parse(provider: str, thread_id: str, data: bytes, *, max_bytes: int = MAX_BYTES) -> list[tuple[str, str]]:
     """Return (native message identity, verbatim text) in source order."""
     _id(thread_id)
     if not isinstance(provider, str) or provider not in ("codex", "agy", "dsh"):
         raise ValueError("unknown_provider")
-    if not isinstance(data, bytes) or not data or len(data) > MAX_BYTES:
+    if not isinstance(data, bytes) or not data or type(max_bytes) is not int or not MAX_BYTES <= max_bytes <= 64 * 1024 * 1024 or len(data) > max_bytes:
         raise ValueError("invalid_input_size")
     try:
         text = data.decode("utf-8-sig", errors="strict")
@@ -235,9 +235,9 @@ def codex_native_page(response: dict[str, object]) -> list[tuple[str, str]]:
     return parse("codex", "isolated", json.dumps({"data": items, "nextCursor": None}).encode("utf-8"))
 
 
-def parse_codex_rollout(data: bytes) -> list[tuple[str, str]]:
+def parse_codex_rollout(data: bytes, *, max_bytes: int = MAX_BYTES) -> list[tuple[str, str]]:
     """Parse an explicitly exported Codex JSONL rollout with adjacent dedup."""
-    if not isinstance(data, bytes) or not data or len(data) > MAX_BYTES:
+    if not isinstance(data, bytes) or not data or type(max_bytes) is not int or not MAX_BYTES <= max_bytes <= 64 * 1024 * 1024 or len(data) > max_bytes:
         raise ValueError("invalid_input_size")
     try:
         text = data.decode("utf-8-sig", errors="strict")
