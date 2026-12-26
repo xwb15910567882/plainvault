@@ -43,7 +43,8 @@ from . import (
 )
 
 _SHA256_RE = re.compile(r"^[0-9A-F]{64}$")
-_FORMAL_VERSION_RE = re.compile(r"-v\d+(?:\.\d+)*\.md$", re.IGNORECASE)
+_G1_VERSION_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])V\d+(?:\.\d+){1,5}(?!\d|\.\d)", re.IGNORECASE)
+_SINGLE_VERSION_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])V\d+(?![A-Za-z0-9])", re.IGNORECASE)
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _DEFAULT_MAX_READ_BYTES = 5_000_000
 _DEFAULT_MAX_WALK_FILES = 10_000
@@ -53,7 +54,12 @@ _backup_name_hook: Callable[[], str] | None = None
 _fsync_hook: Callable[[str], None] | None = None
 _before_replace_hook: Callable[[], None] | None = None
 _after_replace_before_readback_hook: Callable[[], None] | None = None
-_readback_override_hook: Callable[[], bytes] | None = None
+
+
+def _is_formal_version_filename(filename: str) -> bool:
+    """Reject formal versioned Markdown names aligned with G1 (`VERS`) plus single-number Vn."""
+    stem = Path(filename).stem
+    return bool(_G1_VERSION_TOKEN_RE.search(stem) or _SINGLE_VERSION_TOKEN_RE.search(stem))
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -167,7 +173,21 @@ def resolve_vault_target(
     if last_st is None and allow_missing:
         if not is_within_root(root_resolved, cursor):
             return None, None, "PATH_ESCAPE"
-        return cursor, raw_rel_posix, None
+        try:
+            resolved_parent = cursor.parent.resolve(strict=True)
+        except OSError:
+            return None, None, "UNREADABLE_FILE"
+        if not is_within_root(root_resolved, resolved_parent):
+            return None, None, "PATH_ESCAPE"
+        parent_link_err = check_no_links_up_to(root_resolved, resolved_parent)
+        if parent_link_err is not None:
+            return None, None, parent_link_err
+        candidate = resolved_parent / cursor.name
+        cand_rel = candidate.relative_to(root_resolved).as_posix()
+        cand_zone = classify_vault_zone(cand_rel)
+        if cand_zone not in allowed_zones:
+            return None, None, _zone_error(cand_zone)
+        return candidate, cand_rel, None
 
     if last_st is None:
         return None, None, "FILE_MISSING"
@@ -316,8 +336,10 @@ def _remove_quiet(path: Path | None) -> None:
 
 def _write_temp_synced(directory: Path, prefix: str, data: bytes, stage: str) -> tuple[Path | None, str | None]:
     tmp = directory / f".tmp-{prefix}-{uuid.uuid4().hex}.part"
+    created = False
     try:
         with tmp.open("xb") as handle:
+            created = True
             handle.write(data)
             handle.flush()
             if _fsync_hook is not None:
@@ -327,8 +349,11 @@ def _write_temp_synced(directory: Path, prefix: str, data: bytes, stage: str) ->
             _remove_quiet(tmp)
             return None, "STAGING_READBACK_MISMATCH"
         return tmp, None
+    except FileExistsError:
+        return None, "TEMP_FILE_CONFLICT"
     except OSError:
-        _remove_quiet(tmp)
+        if created:
+            _remove_quiet(tmp)
         return None, "STAGING_FSYNC_FAILED"
 
 
@@ -381,6 +406,7 @@ def run_safe_write(
     backup_dir_str: str,
     *,
     expected_sha256: str | None = None,
+    expected_source_sha256: str | None = None,
     apply: bool = False,
 ) -> tuple[dict[str, object], int]:
     """Safely overwrite one existing non-restricted, non-formal vault file (B05)."""
@@ -398,7 +424,7 @@ def run_safe_write(
     if raw_zone in RESTRICTED_ZONES:
         return _fail(_zone_error(raw_zone), state="NOT_WRITTEN")
 
-    if _FORMAL_VERSION_RE.search(rel_path.name):
+    if _is_formal_version_filename(rel_path.name):
         return _fail("FORMAL_VERSION_TARGET_REJECTED", state="NOT_WRITTEN")
 
     root, root_err = validate_safe_dir(root_str)
@@ -426,7 +452,7 @@ def run_safe_write(
     )
     if t_err is not None or target_path is None or norm_rel is None:
         return _fail(t_err or "INVALID_TARGET", state="NOT_WRITTEN")
-    if _FORMAL_VERSION_RE.search(norm_rel.rsplit("/", 1)[-1]):
+    if _is_formal_version_filename(norm_rel.rsplit("/", 1)[-1]):
         return _fail("FORMAL_VERSION_TARGET_REJECTED", state="NOT_WRITTEN")
 
     original_bytes, orig_read_err = _read_checked_regular(target_path, reject_hardlinks=True)
@@ -457,6 +483,14 @@ def run_safe_write(
         return _fail("INVALID_EXPECTED_SHA256", state="NOT_WRITTEN")
     if norm_expected != original_sha:
         return _fail("EXPECTED_SHA256_MISMATCH", state="NOT_WRITTEN")
+
+    if expected_source_sha256 is None:
+        return _fail("EXPECTED_SOURCE_SHA256_REQUIRED", state="NOT_WRITTEN")
+    norm_expected_src = expected_source_sha256.strip().upper()
+    if not _SHA256_RE.fullmatch(norm_expected_src):
+        return _fail("INVALID_EXPECTED_SOURCE_SHA256", state="NOT_WRITTEN")
+    if norm_expected_src != source_sha:
+        return _fail("EXPECTED_SOURCE_SHA256_MISMATCH", state="NOT_WRITTEN")
 
     # Step A: Exclusive external backup + readback hash verification.
     backup_name = _backup_name_hook() if _backup_name_hook is not None else f"safe-backup-{uuid.uuid4().hex[:16]}.bak"
@@ -493,20 +527,12 @@ def run_safe_write(
         _remove_quiet(tmp_stage)
         return _fail("ATOMIC_REPLACE_FAILED", state="NOT_WRITTEN", backup_name=backup_name)
 
-    # Step E: Post-replace readback and conditional rollback.
+    # Step E: Post-replace first verification read, independent reread, and guarded rollback.
     if _after_replace_before_readback_hook is not None:
         _after_replace_before_readback_hook()
 
-    actual_bytes, actual_err = _read_checked_regular(target_path, reject_hardlinks=True)
-    if actual_err is not None or actual_bytes is None:
-        return _fail(
-            "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED",
-            state="WRITTEN_UNVERIFIED",
-            backup_name=backup_name,
-        )
-
-    reported_bytes = _readback_override_hook() if _readback_override_hook is not None else actual_bytes
-    if reported_bytes == source_bytes and actual_bytes == source_bytes:
+    first_bytes, first_err = _read_checked_regular(target_path, reject_hardlinks=True)
+    if first_err is None and first_bytes == source_bytes:
         return {
             "schema": 1,
             "status": PASS,
@@ -518,11 +544,27 @@ def run_safe_write(
             "backup_name": backup_name,
         }, exit_code_for(PASS)
 
-    # Only roll back when the on-disk target still holds the exact bytes we wrote.
-    if actual_bytes != source_bytes:
+    # First verification failed; perform an independent reread to classify ownership before rollback.
+    recheck_bytes, recheck_err = _read_checked_regular(target_path, reject_hardlinks=True)
+    if recheck_err is not None or recheck_bytes is None:
+        return _fail(
+            "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED",
+            state="WRITTEN_UNVERIFIED",
+            backup_name=backup_name,
+        )
+    if recheck_bytes != source_bytes:
         return _fail(
             "THIRD_PARTY_MODIFIED_CONFLICT",
             state="CONFLICT_PRESERVED",
+            backup_name=backup_name,
+        )
+
+    # Confirm exclusive backup still holds original bytes before staging rollback.
+    bak_bytes, bak_read_err = _read_checked_regular(backup_path, reject_hardlinks=True)
+    if bak_read_err is not None or bak_bytes != original_bytes:
+        return _fail(
+            "ROLLBACK_FAILED_MANUAL_REQUIRED",
+            state="WRITTEN_UNVERIFIED",
             backup_name=backup_name,
         )
 
@@ -533,8 +575,40 @@ def run_safe_write(
             state="WRITTEN_UNVERIFIED",
             backup_name=backup_name,
         )
+
+    # Final identity and byte check immediately before rollback os.replace().
+    pre_rb_target, _pre_rb_rel, pre_rb_res_err = resolve_vault_target(
+        root,
+        norm_rel,
+        allowed_zones=DEFAULT_GENERAL_READ_ZONES,
+        expect_dir=False,
+        reject_hardlinks=True,
+    )
+    if pre_rb_res_err is not None or pre_rb_target is None:
+        _remove_quiet(tmp_rb)
+        return _fail(
+            "ROLLBACK_FAILED_MANUAL_REQUIRED",
+            state="WRITTEN_UNVERIFIED",
+            backup_name=backup_name,
+        )
+    pre_rb_bytes, pre_rb_read_err = _read_checked_regular(pre_rb_target, reject_hardlinks=True)
+    if pre_rb_read_err is not None or pre_rb_bytes is None:
+        _remove_quiet(tmp_rb)
+        return _fail(
+            "ROLLBACK_FAILED_MANUAL_REQUIRED",
+            state="WRITTEN_UNVERIFIED",
+            backup_name=backup_name,
+        )
+    if pre_rb_bytes != source_bytes:
+        _remove_quiet(tmp_rb)
+        return _fail(
+            "THIRD_PARTY_MODIFIED_CONFLICT",
+            state="CONFLICT_PRESERVED",
+            backup_name=backup_name,
+        )
+
     try:
-        os.replace(tmp_rb, target_path)
+        os.replace(tmp_rb, pre_rb_target)
     except OSError:
         _remove_quiet(tmp_rb)
         return _fail(
@@ -543,7 +617,7 @@ def run_safe_write(
             backup_name=backup_name,
         )
 
-    rb_bytes, rb_err = _read_checked_regular(target_path, reject_hardlinks=True)
+    rb_bytes, rb_err = _read_checked_regular(pre_rb_target, reject_hardlinks=True)
     if rb_err is not None or rb_bytes != original_bytes:
         return _fail(
             "ROLLBACK_FAILED_MANUAL_REQUIRED",

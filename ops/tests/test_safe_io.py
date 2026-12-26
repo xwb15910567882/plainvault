@@ -121,7 +121,15 @@ class SafeIOTests(unittest.TestCase):
         safe_io._fsync_hook = None
         safe_io._before_replace_hook = None
         safe_io._after_replace_before_readback_hook = None
-        safe_io._readback_override_hook = None
+
+    def _assert_no_host_paths(self, payload: dict[str, object]) -> None:
+        marker = self.work.name
+        for key, val in payload.items():
+            text = str(val)
+            self.assertNotIn(marker, text, key)
+            self.assertNotIn(str(self.vault), text, key)
+            self.assertNotIn(str(self.backup_dir), text, key)
+            self.assertNotIn(str(self.source_path), text, key)
 
     def _assert_no_sentinels(self, text: str) -> None:
         self.assertNotIn(self.personal_sentinel, text)
@@ -249,6 +257,7 @@ class SafeIOTests(unittest.TestCase):
             str(self.source_path),
             str(self.backup_dir),
             expected_sha256=sha256_bytes(self.original_bytes),
+            expected_source_sha256=sha256_bytes(self.source_bytes),
             apply=True,
         )
         self.assertEqual(code, 1)
@@ -357,14 +366,16 @@ class SafeIOTests(unittest.TestCase):
         self.assertEqual(p2["reason"], "EXPECTED_SHA256_REQUIRED")
         self.assertEqual(self.target_path.read_bytes(), self.original_bytes)
 
-        # Restricted target (personal/USER.md) even with apply=True + exact hash
+        # Restricted target (personal/USER.md) even with apply=True + exact hashes
         user_bytes = (self.vault / "personal" / "USER.md").read_bytes()
+        fake_src_sha = sha256_bytes(fake_src.read_bytes())
         p3, c3 = run_safe_write(
             str(self.vault),
             "personal/USER.md",
             str(fake_src),
             str(self.backup_dir),
             expected_sha256=sha256_bytes(user_bytes),
+            expected_source_sha256=fake_src_sha,
             apply=True,
         )
         self.assertEqual(c3, 1)
@@ -372,13 +383,14 @@ class SafeIOTests(unittest.TestCase):
         self.assertEqual((self.vault / "personal" / "USER.md").read_bytes(), user_bytes)
         self._assert_no_sentinels(json.dumps(p3, ensure_ascii=False))
 
-        # Formal versioned file even with apply=True + exact hash
+        # Formal versioned file even with apply=True + exact hashes
         p4, c4 = run_safe_write(
             str(self.vault),
             self.formal_rel,
             str(fake_src),
             str(self.backup_dir),
             expected_sha256=sha256_bytes(self.formal_bytes),
+            expected_source_sha256=fake_src_sha,
             apply=True,
         )
         self.assertEqual(c4, 1)
@@ -396,6 +408,7 @@ class SafeIOTests(unittest.TestCase):
             str(self.source_path),
             str(self.backup_dir),
             expected_sha256=orig_sha,
+            expected_source_sha256=src_sha,
             apply=True,
         )
         self.assertEqual(code, 0, payload)
@@ -405,10 +418,7 @@ class SafeIOTests(unittest.TestCase):
         self.assertEqual(self.target_path.read_bytes(), self.source_bytes)
         b_name = str(payload["backup_name"])
         self.assertEqual((self.backup_dir / b_name).read_bytes(), self.original_bytes)
-        raw_out = json.dumps(payload, ensure_ascii=False)
-        self.assertNotIn(str(self.vault), raw_out)
-        self.assertNotIn(str(self.backup_dir), raw_out)
-        self.assertNotIn(str(self.source_path), raw_out)
+        self._assert_no_host_paths(payload)
         self.assertEqual(payload["new_sha256"], src_sha)
 
         # Reset target for fault injections
@@ -421,7 +431,7 @@ class SafeIOTests(unittest.TestCase):
         safe_io._before_replace_hook = _mutate_src
         p_sc, c_sc = run_safe_write(
             str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
-            expected_sha256=orig_sha, apply=True,
+            expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
         )
         self.assertEqual(c_sc, 1)
         self.assertEqual(p_sc["reason"], "SOURCE_CHANGED_BEFORE_COMMIT")
@@ -433,7 +443,7 @@ class SafeIOTests(unittest.TestCase):
         safe_io._before_replace_hook = lambda: self.target_path.write_bytes(b"concurrent target edit")
         p_tc, c_tc = run_safe_write(
             str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
-            expected_sha256=orig_sha, apply=True,
+            expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
         )
         self.assertEqual(c_tc, 1)
         self.assertEqual(p_tc["reason"], "TARGET_CHANGED_BEFORE_COMMIT")
@@ -448,7 +458,7 @@ class SafeIOTests(unittest.TestCase):
         safe_io._backup_name_hook = lambda: "fixed-backup.bak"
         p_bc, c_bc = run_safe_write(
             str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
-            expected_sha256=orig_sha, apply=True,
+            expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
         )
         self.assertEqual(c_bc, 1)
         self.assertEqual(p_bc["reason"], "BACKUP_CONFLICT")
@@ -465,7 +475,7 @@ class SafeIOTests(unittest.TestCase):
         safe_io._fsync_hook = _fail_fsync
         p_fs, c_fs = run_safe_write(
             str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
-            expected_sha256=orig_sha, apply=True,
+            expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
         )
         self.assertEqual(c_fs, 1)
         self.assertEqual(p_fs["reason"], "STAGING_FSYNC_FAILED")
@@ -475,24 +485,12 @@ class SafeIOTests(unittest.TestCase):
         self.assertEqual(leftovers, [])
         safe_io._fsync_hook = None
 
-        # Fault 5: post-replace readback failure with target still equal to written bytes -> ROLLED_BACK
-        safe_io._readback_override_hook = lambda: b"corrupt-readback"
-        p_rb, c_rb = run_safe_write(
-            str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
-            expected_sha256=orig_sha, apply=True,
-        )
-        self.assertEqual(c_rb, 1)
-        self.assertEqual(p_rb["reason"], "READBACK_FAILED_ROLLED_BACK")
-        self.assertEqual(p_rb["state"], "ROLLED_BACK")
-        self.assertEqual(self.target_path.read_bytes(), self.original_bytes)
-        safe_io._readback_override_hook = None
-
-        # Fault 6: post-replace readback failure with third-party modification -> CONFLICT_PRESERVED
+        # Fault 5: post-replace readback failure with third-party modification -> CONFLICT_PRESERVED
         third_party = b"THIRD_PARTY_EDIT_KEEP_ME"
         safe_io._after_replace_before_readback_hook = lambda: self.target_path.write_bytes(third_party)
         p_tp, c_tp = run_safe_write(
             str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
-            expected_sha256=orig_sha, apply=True,
+            expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
         )
         self.assertEqual(c_tp, 1)
         self.assertEqual(p_tp["reason"], "THIRD_PARTY_MODIFIED_CONFLICT")
@@ -500,11 +498,11 @@ class SafeIOTests(unittest.TestCase):
         self.assertEqual(self.target_path.read_bytes(), third_party)
         self.target_path.write_bytes(self.original_bytes)
 
-        # Fault 7: post-replace target disappeared -> WRITTEN_UNVERIFIED
+        # Fault 6: post-replace target disappeared -> WRITTEN_UNVERIFIED
         safe_io._after_replace_before_readback_hook = lambda: self.target_path.unlink()
         p_uv, c_uv = run_safe_write(
             str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
-            expected_sha256=orig_sha, apply=True,
+            expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
         )
         self.assertEqual(c_uv, 1)
         self.assertEqual(p_uv["reason"], "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED")
@@ -558,16 +556,253 @@ class SafeIOTests(unittest.TestCase):
         self.assertEqual(json.loads(proc_missing.stderr)["reason"], "EXPECTED_SHA256_REQUIRED")
         self.assertNotIn(str(self.vault), proc_missing.stderr)
 
-        # --apply with matching hash -> exit 0
+        # --apply with matching target and source hashes -> exit 0
+        src_sha = sha256_bytes(self.source_bytes)
         proc_ok = _run_cli(
             "safe-write", "--root", str(self.vault), "--target", self.target_rel,
             "--source", str(self.source_path), "--backup-dir", str(self.backup_dir),
-            "--expected-sha256", orig_sha, "--apply",
+            "--expected-sha256", orig_sha, "--expected-source-sha256", src_sha, "--apply",
         )
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
         ok_json = json.loads(proc_ok.stdout)
+        self._assert_no_host_paths(ok_json)
         self.assertEqual(ok_json["state"], "WRITTEN_VERIFIED")
-        self.assertEqual(hashlib.sha256(self.target_path.read_bytes()).hexdigest().upper(), sha256_bytes(self.source_bytes))
+        self.assertEqual(hashlib.sha256(self.target_path.read_bytes()).hexdigest().upper(), src_sha)
+
+    def test_p4a_fix1_rollback_reread_and_late_third_party_edit(self) -> None:
+        orig_sha = sha256_bytes(self.original_bytes)
+        src_sha = sha256_bytes(self.source_bytes)
+        orig_read_bytes = Path.read_bytes
+
+        # 1a: one-shot failure on first post-replace verification read -> independent reread confirms
+        # target still equals written bytes -> staged rollback restores original bytes.
+        replaced = {"done": False}
+        failed_once = {"done": False}
+
+        def _fail_first_post_read(self_p: Path) -> bytes:
+            if replaced["done"] and not failed_once["done"] and self_p == self.target_path:
+                failed_once["done"] = True
+                raise OSError("transient post-replace read error")
+            return orig_read_bytes(self_p)
+
+        safe_io._after_replace_before_readback_hook = lambda: replaced.__setitem__("done", True)
+        with mock.patch.object(Path, "read_bytes", _fail_first_post_read):
+            p_1a, c_1a = run_safe_write(
+                str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+                expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+            )
+        self.assertEqual(c_1a, 1)
+        self.assertEqual(p_1a["reason"], "READBACK_FAILED_ROLLED_BACK")
+        self.assertEqual(p_1a["state"], "ROLLED_BACK")
+        self.assertEqual(self.target_path.read_bytes(), self.original_bytes)
+        self.assertEqual((self.backup_dir / str(p_1a["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
+
+        # 1b: persistent unreadable after replace -> WRITTEN_UNVERIFIED, backup preserved, no temp leftovers.
+        self.target_path.write_bytes(self.original_bytes)
+        replaced["done"] = False
+
+        def _always_fail_post_read(self_p: Path) -> bytes:
+            if replaced["done"] and self_p == self.target_path:
+                raise OSError("persistent read error")
+            return orig_read_bytes(self_p)
+
+        safe_io._after_replace_before_readback_hook = lambda: replaced.__setitem__("done", True)
+        with mock.patch.object(Path, "read_bytes", _always_fail_post_read):
+            p_1b, c_1b = run_safe_write(
+                str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+                expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+            )
+        self.assertEqual(c_1b, 1)
+        self.assertEqual(p_1b["reason"], "POST_WRITE_UNVERIFIED_MANUAL_REQUIRED")
+        self.assertEqual(p_1b["state"], "WRITTEN_UNVERIFIED")
+        self.assertEqual((self.backup_dir / str(p_1b["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
+
+        # 1c: third-party edits target during rollback fsync -> MUST preserve third-party edit, NOT overwrite.
+        self.target_path.write_bytes(self.original_bytes)
+        replaced["done"] = False
+        failed_once["done"] = False
+        third_bytes = b"# Third party late edit\n"
+
+        def _mutate_during_rollback_fsync(stage: str) -> None:
+            if stage == "rollback":
+                self.target_path.write_bytes(third_bytes)
+
+        safe_io._after_replace_before_readback_hook = lambda: replaced.__setitem__("done", True)
+        safe_io._fsync_hook = _mutate_during_rollback_fsync
+        with mock.patch.object(Path, "read_bytes", _fail_first_post_read):
+            p_1c, c_1c = run_safe_write(
+                str(self.vault), self.target_rel, str(self.source_path), str(self.backup_dir),
+                expected_sha256=orig_sha, expected_source_sha256=src_sha, apply=True,
+            )
+        self.assertEqual(c_1c, 1)
+        self.assertEqual(p_1c["reason"], "THIRD_PARTY_MODIFIED_CONFLICT")
+        self.assertEqual(p_1c["state"], "CONFLICT_PRESERVED")
+        self.assertEqual(self.target_path.read_bytes(), third_bytes)
+        self.assertEqual((self.backup_dir / str(p_1c["backup_name"])).read_bytes(), self.original_bytes)
+        self.assertEqual([p.name for p in self.target_path.parent.iterdir() if p.name.startswith(".tmp-")], [])
+
+    def test_p4a_fix2_apply_binds_approved_source_sha256(self) -> None:
+        first_bytes = b"# Source first\n"
+        second_bytes = b"# Source second\n"
+        src = self.ext_dir / "swap-src.md"
+        src.write_bytes(first_bytes)
+        bak_dir = self.work / "backups-fix2"
+        bak_dir.mkdir()
+
+        pre, pre_code = run_safe_write(str(self.vault), self.target_rel, str(src), str(bak_dir), apply=False)
+        self.assertEqual(pre_code, 0)
+        orig_sha = str(pre["original_sha256"])
+        first_sha = str(pre["source_sha256"])
+
+        # Swap source AFTER precheck
+        src.write_bytes(second_bytes)
+        second_sha = sha256_bytes(second_bytes)
+
+        # Missing expected_source_sha256 rejected before backup
+        p_miss, c_miss = run_safe_write(
+            str(self.vault), self.target_rel, str(src), str(bak_dir),
+            expected_sha256=orig_sha, apply=True,
+        )
+        self.assertEqual(c_miss, 1)
+        self.assertEqual(p_miss["reason"], "EXPECTED_SOURCE_SHA256_REQUIRED")
+        self.assertEqual(p_miss["state"], "NOT_WRITTEN")
+        self.assertEqual(list(bak_dir.iterdir()), [])
+        self.assertEqual(self.target_path.read_bytes(), self.original_bytes)
+
+        # CLI missing --expected-source-sha256 -> exit 2
+        proc_miss = _run_cli(
+            "safe-write", "--root", str(self.vault), "--target", self.target_rel,
+            "--source", str(src), "--backup-dir", str(bak_dir),
+            "--expected-sha256", orig_sha, "--apply",
+        )
+        self.assertEqual(proc_miss.returncode, 2)
+        self.assertEqual(json.loads(proc_miss.stderr)["reason"], "EXPECTED_SOURCE_SHA256_REQUIRED")
+        self.assertEqual(list(bak_dir.iterdir()), [])
+
+        # Mismatched expected_source_sha256 (stale first_sha) rejected before backup
+        p_mm, c_mm = run_safe_write(
+            str(self.vault), self.target_rel, str(src), str(bak_dir),
+            expected_sha256=orig_sha, expected_source_sha256=first_sha, apply=True,
+        )
+        self.assertEqual(c_mm, 1)
+        self.assertEqual(p_mm["reason"], "EXPECTED_SOURCE_SHA256_MISMATCH")
+        self.assertEqual(p_mm["state"], "NOT_WRITTEN")
+        self.assertEqual(list(bak_dir.iterdir()), [])
+        self.assertEqual(self.target_path.read_bytes(), self.original_bytes)
+
+        # CLI mismatched --expected-source-sha256 -> exit 1 before backup
+        proc_mm = _run_cli(
+            "safe-write", "--root", str(self.vault), "--target", self.target_rel,
+            "--source", str(src), "--backup-dir", str(bak_dir),
+            "--expected-sha256", orig_sha, "--expected-source-sha256", first_sha, "--apply",
+        )
+        self.assertEqual(proc_mm.returncode, 1)
+        self.assertEqual(json.loads(proc_mm.stdout)["reason"], "EXPECTED_SOURCE_SHA256_MISMATCH")
+        self.assertEqual(list(bak_dir.iterdir()), [])
+
+        # In-call source mutation still caught before commit
+        safe_io._before_replace_hook = lambda: src.write_bytes(b"# Source mutated mid-call\n")
+        p_mid, c_mid = run_safe_write(
+            str(self.vault), self.target_rel, str(src), str(bak_dir),
+            expected_sha256=orig_sha, expected_source_sha256=second_sha, apply=True,
+        )
+        self.assertEqual(c_mid, 1)
+        self.assertEqual(p_mid["reason"], "SOURCE_CHANGED_BEFORE_COMMIT")
+        self.assertEqual(p_mid["state"], "NOT_WRITTEN")
+        self.assertEqual(self.target_path.read_bytes(), self.original_bytes)
+        safe_io._before_replace_hook = None
+        src.write_bytes(second_bytes)
+
+        # Matching target & source hashes succeed
+        p_ok, c_ok = run_safe_write(
+            str(self.vault), self.target_rel, str(src), str(bak_dir),
+            expected_sha256=orig_sha, expected_source_sha256=second_sha, apply=True,
+        )
+        self.assertEqual(c_ok, 0)
+        self.assertEqual(p_ok["reason"], "APPLIED")
+        self.assertEqual(p_ok["state"], "WRITTEN_VERIFIED")
+        self.assertEqual(self.target_path.read_bytes(), second_bytes)
+
+    def test_p4a_fix3_formal_version_g1_patterns_rejected(self) -> None:
+        bak_dir = self.work / "backups-fix3"
+        bak_dir.mkdir()
+        src_sha = sha256_bytes(self.source_bytes)
+        formal_names = (
+            "spec_V1.2.md",
+            "V1.2.md",
+            "V1.2_spec.md",
+            "registration-v0.2.md",
+            "方案_v2.md",
+        )
+        for fname in formal_names:
+            rel = f"projects/demo/docs/{fname}"
+            fpath = self.vault / "projects" / "demo" / "docs" / fname
+            orig = f"# Formal {fname}\n".encode("utf-8")
+            fpath.write_bytes(orig)
+
+            p_pre, c_pre = run_safe_write(str(self.vault), rel, str(self.source_path), str(bak_dir), apply=False)
+            self.assertEqual(c_pre, 1, fname)
+            self.assertEqual(p_pre["reason"], "FORMAL_VERSION_TARGET_REJECTED", fname)
+            self.assertEqual(p_pre["state"], "NOT_WRITTEN", fname)
+
+            p_app, c_app = run_safe_write(
+                str(self.vault), rel, str(self.source_path), str(bak_dir),
+                expected_sha256=sha256_bytes(orig), expected_source_sha256=src_sha, apply=True,
+            )
+            self.assertEqual(c_app, 1, fname)
+            self.assertEqual(p_app["reason"], "FORMAL_VERSION_TARGET_REJECTED", fname)
+            self.assertEqual(p_app["state"], "NOT_WRITTEN", fname)
+            self.assertEqual(fpath.read_bytes(), orig, fname)
+        self.assertEqual(list(bak_dir.iterdir()), [])
+
+        # Positive control: unversioned drafts still pass precheck and apply
+        for dname in ("draft.md", "deadline-check-draft.md"):
+            rel = f"projects/demo/{dname}"
+            dpath = self.vault / "projects" / "demo" / dname
+            orig = f"# Draft {dname}\n".encode("utf-8")
+            dpath.write_bytes(orig)
+            p_pre, c_pre = run_safe_write(str(self.vault), rel, str(self.source_path), str(bak_dir), apply=False)
+            self.assertEqual(c_pre, 0, dname)
+            self.assertEqual(p_pre["reason"], "PRECHECK_OK", dname)
+            p_app, c_app = run_safe_write(
+                str(self.vault), rel, str(self.source_path), str(bak_dir),
+                expected_sha256=sha256_bytes(orig), expected_source_sha256=src_sha, apply=True,
+            )
+            self.assertEqual(c_app, 0, dname)
+            self.assertEqual(p_app["state"], "WRITTEN_VERIFIED", dname)
+            self.assertEqual(dpath.read_bytes(), self.source_bytes, dname)
+
+    def test_p4a_fix4_exclusive_temp_conflict_preserves_existing_file(self) -> None:
+        fixed_tmp = self.ext_dir / ".tmp-safe-fixed.part"
+        preexisting = b"PREEXISTING_KEEP_INTACT"
+        fixed_tmp.write_bytes(preexisting)
+        target = self.ext_dir / "should-not-exist.md"
+
+        class _FixedUUID:
+            hex = "fixed"
+
+        with mock.patch("ops.safe_io.uuid.uuid4", return_value=_FixedUUID()):
+            ok, err = write_new_exclusive(target, b"new content")
+        self.assertFalse(ok)
+        self.assertEqual(err, "TEMP_FILE_CONFLICT")
+        self.assertTrue(fixed_tmp.exists())
+        self.assertEqual(fixed_tmp.read_bytes(), preexisting)
+        self.assertFalse(target.exists())
+
+        # Control: when our own exclusive temp file IS created and fsync fails, it IS cleaned up
+        def _fail_excl(stage: str) -> None:
+            if stage == "exclusive":
+                raise OSError("injected exclusive fsync error")
+
+        safe_io._fsync_hook = _fail_excl
+        own_target = self.ext_dir / "own-fsync-fail.md"
+        ok2, err2 = write_new_exclusive(own_target, b"new content", temp_prefix="own")
+        self.assertFalse(ok2)
+        self.assertEqual(err2, "STAGING_FSYNC_FAILED")
+        self.assertFalse(own_target.exists())
+        self.assertEqual([p.name for p in self.ext_dir.iterdir() if p.name.startswith(".tmp-own-")], [])
 
 
 if __name__ == "__main__":

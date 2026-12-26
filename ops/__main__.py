@@ -105,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--source", required=True, help="External source file path")
     sw.add_argument("--backup-dir", required=True, help="External directory for exclusive original backup")
     sw.add_argument("--expected-sha256", help="Expected 64-hex SHA-256 of the current target (required with --apply)")
+    sw.add_argument("--expected-source-sha256", help="Expected 64-hex SHA-256 of the approved source (required with --apply)")
     sw.add_argument("--apply", action="store_true", help="Apply write after precheck and exclusive backup")
 
     return parser
@@ -191,14 +192,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "safe-write":
         if args.expected_sha256 is not None and not _REV64_RE.fullmatch(args.expected_sha256.strip().upper()):
             return _emit_arg_error("INVALID_EXPECTED_SHA256")
+        if args.expected_source_sha256 is not None and not _REV64_RE.fullmatch(args.expected_source_sha256.strip().upper()):
+            return _emit_arg_error("INVALID_EXPECTED_SOURCE_SHA256")
         if args.apply and args.expected_sha256 is None:
             return _emit_arg_error("EXPECTED_SHA256_REQUIRED")
+        if args.apply and args.expected_source_sha256 is None:
+            return _emit_arg_error("EXPECTED_SOURCE_SHA256_REQUIRED")
         payload, code = run_safe_write(
             args.root,
             args.target,
             args.source,
             args.backup_dir,
             expected_sha256=args.expected_sha256,
+            expected_source_sha256=args.expected_source_sha256,
             apply=args.apply,
         )
         _emit(payload)
