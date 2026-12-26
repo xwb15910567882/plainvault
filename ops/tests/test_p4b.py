@@ -46,7 +46,7 @@ def _cleanup_work_root(case_dir: Path) -> None:
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-B", "-m", "ops", *args],
+        [sys.executable, "-B", "-X", "utf8", "-m", "ops", *args],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -465,7 +465,7 @@ class P4bTests(unittest.TestCase):
         self.assertEqual(p_cb["status"], UNKNOWN)
         self.assertFalse(p_cb["can_move"])
         self.assertIn("DATE_BASIS_MISSING", p_cb["evidence_issues"])
-        self.assertIn("SUCCESSION_OR_BATCH_MISSING", p_cb["evidence_issues"])
+        self.assertIn("DIRECT_SUCCESSOR_MISSING", p_cb["evidence_issues"])
 
         # Future structured date rejected
         cold_fut = v / "projects" / "cold-fut"
@@ -498,6 +498,220 @@ class P4bTests(unittest.TestCase):
         stages = {Path(it["rel_path"]).name: it["retention_stage"] for it in plan_json["items"]}
         self.assertEqual(stages["doc-v1.0.md"], "STAGE_90D_ELIGIBLE_FOR_REVIEW")
         self.assertEqual(stages["temp-card-01.md"], "TEMP_CARD_30D_ELIGIBLE_FOR_REVIEW")
+
+    def test_archive_review2_identity_frozen_plan_equiv_versions_and_cold_meta(self) -> None:
+        v = self.work / "arch-r2-vault"
+        (v / "projects" / "community" / "docs").mkdir(parents=True)
+        (v / "projects" / "fsplit" / "docs").mkdir(parents=True)
+        (v / "projects" / "archive-dest").mkdir(parents=True)
+        (v / "AI-INDEX.md").write_text(
+            "| Community | 拆分 | [README](projects/community/README.md) | [CURRENT](projects/community/CURRENT.md) |\n"
+            "## 冻结项目\n"
+            "- [frozen-single](projects/f.md)\n"
+            "- [frozen-split](projects/fsplit/README.md)\n",
+            encoding="utf-8",
+        )
+        (v / "projects" / "community" / "README.md").write_text("[x](old.md)\n", encoding="utf-8")
+        (v / "projects" / "community" / "CURRENT.md").write_text("Current\n", encoding="utf-8")
+        old_file = v / "projects" / "community" / "old.md"
+        old_bytes = b"active referenced target\n"
+        old_file.write_bytes(old_bytes)
+        old_sha = sha256_bytes(old_bytes)
+
+        (v / "projects" / "f.md").write_text("FROZEN_SINGLE_SECRET\n", encoding="utf-8")
+        (v / "projects" / "fsplit" / "README.md").write_text("FROZEN_SPLIT_SECRET\n", encoding="utf-8")
+        (v / "projects" / "fsplit" / "docs" / "note.md").write_text("FROZEN_SPLIT_DOC_SECRET\n", encoding="utf-8")
+
+        bak_dir = self.work / "arch-r2-bak"
+        bak_dir.mkdir()
+        dest_dir = v / "projects" / "archive-dest"
+
+        # §3.1: target identity None on first lookup only MUST fail closed on BOTH preview and --apply
+        orig_fid = archive_mod._file_identity
+
+        def _make_first_none():
+            state = {"n": 0}
+
+            def _wrapped(st: os.stat_result):
+                state["n"] += 1
+                if state["n"] == 1:
+                    return None
+                return orig_fid(st)
+
+            return _wrapped
+
+        with mock.patch.object(archive_mod, "_file_identity", side_effect=_make_first_none()):
+            p_prev_none, c_prev_none = run_archive_old(
+                str(v), "projects/community/old.md", dest_dir_rel="projects/archive-dest"
+            )
+        self.assertEqual(c_prev_none, 1)
+        self.assertEqual(p_prev_none["reason"], "FILE_IDENTITY_UNAVAILABLE")
+        self.assertFalse(p_prev_none["can_move"])
+
+        with mock.patch.object(archive_mod, "_file_identity", side_effect=_make_first_none()):
+            p_app_none, c_app_none = run_archive_old(
+                str(v),
+                "projects/community/old.md",
+                dest_dir_rel="projects/archive-dest",
+                backup_dir_str=str(bak_dir),
+                expected_sha256=old_sha,
+                apply=True,
+            )
+        self.assertEqual(c_app_none, 1)
+        self.assertEqual(p_app_none["reason"], "FILE_IDENTITY_UNAVAILABLE")
+        self.assertFalse(p_app_none["can_move"])
+        self.assertEqual(old_file.read_bytes(), old_bytes)
+        self.assertEqual(list(dest_dir.iterdir()), [])
+        self.assertEqual(list(bak_dir.iterdir()), [])
+
+        # Real identity control still detects ACTIVE_DEPENDENCY_BLOCKED
+        p_ctrl, c_ctrl = run_archive_old(str(v), "projects/community/old.md", dest_dir_rel="projects/archive-dest")
+        self.assertEqual(c_ctrl, 1)
+        self.assertIn("ACTIVE_DEPENDENCY_BLOCKED", p_ctrl["blockers"])
+
+        # §3.2a: archive-plan skips frozen single & split entries with ZERO body reads and marks coverage incomplete
+        orig_read_restricted = archive_mod.read_restricted_bytes
+        read_targets: list[str] = []
+
+        def _spy_read(root_p: Path, rel_p: str, **kwargs: object):
+            read_targets.append(rel_p)
+            return orig_read_restricted(root_p, rel_p, **kwargs)  # type: ignore[arg-type]
+
+        out_proj = self.work / "plan-proj.json"
+        with mock.patch.object(archive_mod, "read_restricted_bytes", side_effect=_spy_read):
+            p_plan_proj, c_plan_proj = run_archive_plan(
+                str(v), "projects", str(out_proj), today_str="2026-12-26", media_id="DISK-01", copy_verified=True
+            )
+        self.assertEqual(c_plan_proj, 1)
+        self.assertEqual(p_plan_proj["status"], UNKNOWN)
+        self.assertFalse(p_plan_proj["can_move"])
+        self.assertIn("FROZEN_ITEMS_EXCLUDED_COVERAGE_INCOMPLETE", p_plan_proj["evidence_issues"])
+        self.assertFalse(any(t.endswith("f.md") or "fsplit/" in t for t in read_targets), read_targets)
+        proj_plan_json = json.loads(out_proj.read_text(encoding="utf-8"))
+        skipped = [it for it in proj_plan_json["items"] if it.get("status") == "SKIPPED_FROZEN"]
+        self.assertGreaterEqual(len(skipped), 3)
+        self.assertTrue(all(it["can_move"] is False for it in proj_plan_json["items"]))
+
+        # Directly targeting a frozen split project dir fails immediately with zero body reads
+        read_targets.clear()
+        out_fsplit = self.work / "plan-fsplit.json"
+        with mock.patch.object(archive_mod, "read_restricted_bytes", side_effect=_spy_read):
+            p_fsplit, c_fsplit = run_archive_plan(
+                str(v), "projects/fsplit", str(out_fsplit), today_str="2026-12-26", media_id="DISK-01", copy_verified=True
+            )
+        self.assertEqual(c_fsplit, 1)
+        self.assertEqual(p_fsplit["status"], FAIL)
+        self.assertEqual(p_fsplit["reason"], "FROZEN_PROJECT_TARGET_BLOCKED")
+        self.assertFalse(p_fsplit["can_move"])
+        self.assertEqual(read_targets, [])
+        self.assertFalse(out_fsplit.exists())
+
+        # §3.2b: equivalent versions (s-v2.0.md & s-v02.0.md) MUST block as AMBIGUOUS_VERSION_FAMILY
+        s1 = v / "projects" / "community" / "docs" / "s-v1.0.md"
+        s2 = v / "projects" / "community" / "docs" / "s-v2.0.md"
+        s02 = v / "projects" / "community" / "docs" / "s-v02.0.md"
+        s1.write_bytes(b"v1 content\n")
+        s2.write_bytes(b"v2 content\n")
+        s02.write_bytes(b"v02 content\n")
+        p_eq, c_eq = run_archive_old(str(v), "projects/community/docs/s-v1.0.md", dest_dir_rel="projects/archive-dest")
+        self.assertEqual(c_eq, 1)
+        self.assertIn("AMBIGUOUS_VERSION_FAMILY", p_eq["blockers"])
+        self.assertFalse(p_eq["can_move"])
+
+        # Remove duplicate s-v02.0.md and add real s-v3.0.md -> PREVIEW_OK
+        s02.unlink()
+        s3 = v / "projects" / "community" / "docs" / "s-v3.0.md"
+        s3.write_bytes(b"v3 content\n")
+        p_eq_ok, c_eq_ok = run_archive_old(
+            str(v), "projects/community/docs/s-v1.0.md", dest_dir_rel="projects/archive-dest"
+        )
+        self.assertEqual(c_eq_ok, 0, p_eq_ok)
+        self.assertEqual(p_eq_ok["reason"], "PREVIEW_OK")
+        self.assertFalse(p_eq_ok["can_move"])
+
+        # §3.3: 3 cold-archive counterexamples on versioned doc-v1.0.md
+        cases = [
+            (
+                "no-batch",
+                "接替日期: 2026-01-01\n直接接替: v2.0\n",
+                ["SUBSEQUENT_BATCH_MISSING"],
+            ),
+            (
+                "conflict-date",
+                "接替日期: 2026-01-01\n后续批次: B1\n接替日期: 2027-01-01\n",
+                ["CONFLICTING_DATE_BASIS"],
+            ),
+            (
+                "fenced-only",
+                "```markdown\n接替日期: 2026-01-01\n后续批次: B1\n```\n",
+                ["DATE_BASIS_MISSING", "SUBSEQUENT_BATCH_MISSING"],
+            ),
+        ]
+        for name, body, expected_issues in cases:
+            cdir = v / "projects" / f"cold-r2-{name}"
+            cdir.mkdir()
+            (cdir / "doc-v1.0.md").write_text(body, encoding="utf-8")
+            out_c = self.work / f"plan-r2-{name}.json"
+            p_c, c_c = run_archive_plan(
+                str(v),
+                f"projects/cold-r2-{name}",
+                str(out_c),
+                today_str="2026-12-26",
+                media_id="DISK-01",
+                copy_verified=True,
+            )
+            self.assertEqual(c_c, 1, (name, p_c))
+            self.assertEqual(p_c["status"], UNKNOWN, (name, p_c))
+            self.assertEqual(p_c["reason"], "INSUFFICIENT_COLD_ARCHIVE_EVIDENCE", (name, p_c))
+            self.assertFalse(p_c["can_move"], name)
+            for issue in expected_issues:
+                self.assertIn(issue, p_c["evidence_issues"], (name, p_c))
+            plan_c = json.loads(out_c.read_text(encoding="utf-8"))
+            self.assertFalse(plan_c["can_move"], name)
+            self.assertTrue(all(it["can_move"] is False for it in plan_c["items"]), name)
+
+        # Boundary controls: 29/30/59/60/89/90 days on versioned docs with valid date + batch
+        from datetime import date as _date, timedelta as _td
+
+        today = _date(2026, 12, 26)
+        bdir = v / "projects" / "cold-r2-bounds"
+        bdir.mkdir()
+        expected_stages = {
+            29: "UNDER_30D",
+            30: "STAGE_30D",
+            59: "STAGE_30D",
+            60: "STAGE_60D",
+            89: "STAGE_60D",
+            90: "STAGE_90D_ELIGIBLE_FOR_REVIEW",
+        }
+        for days in expected_stages:
+            dt_s = (today - _td(days=days)).isoformat()
+            (bdir / f"d{days:02d}-v1.0.md").write_text(f"接替日期: {dt_s}\n后续批次: B-OK\n", encoding="utf-8")
+        out_b = self.work / "plan-r2-bounds.json"
+        p_b, c_b = run_archive_plan(
+            str(v), "projects/cold-r2-bounds", str(out_b), today_str="2026-12-26", media_id="DISK-01", copy_verified=True
+        )
+        self.assertEqual(c_b, 1, p_b)
+        self.assertEqual(p_b["status"], UNKNOWN)
+        self.assertFalse(p_b["can_move"])
+        self.assertIn("RETENTION_PERIOD_NOT_MET", p_b["evidence_issues"])
+        plan_b = json.loads(out_b.read_text(encoding="utf-8"))
+        self.assertTrue(all(it["can_move"] is False for it in plan_b["items"]))
+        stage_map = {Path(it["rel_path"]).name: it["retention_stage"] for it in plan_b["items"]}
+        for days, exp_stage in expected_stages.items():
+            self.assertEqual(stage_map[f"d{days:02d}-v1.0.md"], exp_stage)
+
+        # Valid 90d single file passes
+        gdir = v / "projects" / "cold-r2-pass"
+        gdir.mkdir()
+        (gdir / "doc-v1.0.md").write_text("接替日期: 2026-09-27\n后续批次: B-90\n", encoding="utf-8")
+        out_g = self.work / "plan-r2-pass.json"
+        p_g, c_g = run_archive_plan(
+            str(v), "projects/cold-r2-pass", str(out_g), today_str="2026-12-26", media_id="DISK-01", copy_verified=True
+        )
+        self.assertEqual(c_g, 0, p_g)
+        self.assertEqual(p_g["status"], PASS)
+        self.assertFalse(p_g["can_move"])
 
     def test_locks_interrupted_enum_and_cli_smoke(self) -> None:
         # Non-Windows returns UNKNOWN

@@ -76,17 +76,17 @@ _EXTERNAL_SCHEME_RE = re.compile(r"^(?:https?|mailto):", re.IGNORECASE)
 _VERS_RE = re.compile(r"(?<![A-Za-z0-9])V\d+(?:\.\d+){1,5}(?!\d|\.\d)", re.IGNORECASE)
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-_META_DATE_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?(?:superseded_date|archived_date|接替日期|归档日期)\s*[:：]\s*(\d{4}-\d{2}-\d{2})\s*$",
-    re.IGNORECASE | re.MULTILINE,
+_META_DATE_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:superseded_date|archived_date|接替日期|归档日期)\s*[:：]\s*(\S.*?)\s*$",
+    re.IGNORECASE,
 )
-_META_SUCC_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?(?:superseded_by|direct_successor|接替版本|直接接替)\s*[:：]\s*(\S.+?)\s*$",
-    re.IGNORECASE | re.MULTILINE,
+_META_SUCC_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:superseded_by|direct_successor|接替版本|直接接替)\s*[:：]\s*(\S.*?)\s*$",
+    re.IGNORECASE,
 )
-_META_BATCH_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?(?:subsequent_batch|batch_id|后续批次)\s*[:：]\s*(\S.+?)\s*$",
-    re.IGNORECASE | re.MULTILINE,
+_META_BATCH_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:subsequent_batch|batch_id|后续批次)\s*[:：]\s*(\S.*?)\s*$",
+    re.IGNORECASE,
 )
 
 # Optional test hook for deterministic receipt conflict injection.
@@ -469,13 +469,14 @@ def _version_tuple(token: str) -> tuple[int, ...]:
 
 
 def _check_version_protection(target_path: Path) -> str | None:
-    """Verify valid regular non-empty higher-version successors; protect sole/final and rollback window."""
+    """Verify valid regular non-empty higher-version successors; reject duplicates and protect final/rollback."""
     matches = list(_VERS_RE.finditer(target_path.name))
     if len(matches) != 1:
         return None
     my_ver = _version_tuple(matches[0].group(0))
     family = _VERS_RE.sub("{version}", target_path.name).casefold()
-    valid_higher: list[tuple[int, ...]] = []
+    version_counts: dict[tuple[int, ...], int] = {}
+    unique_higher: set[tuple[int, ...]] = set()
     try:
         with os.scandir(target_path.parent) as it:
             for entry in it:
@@ -484,9 +485,6 @@ def _check_version_protection(target_path: Path) -> str | None:
                     continue
                 ef = _VERS_RE.sub("{version}", entry.name).casefold()
                 if ef != family:
-                    continue
-                cand_ver = _version_tuple(em[0].group(0))
-                if cand_ver <= my_ver:
                     continue
                 ep = Path(entry.path)
                 if is_reparse_or_link(ep):
@@ -497,12 +495,17 @@ def _check_version_protection(target_path: Path) -> str | None:
                     continue
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0:
                     continue
-                valid_higher.append(cand_ver)
+                cand_ver = _version_tuple(em[0].group(0))
+                version_counts[cand_ver] = version_counts.get(cand_ver, 0) + 1
+                if cand_ver > my_ver:
+                    unique_higher.add(cand_ver)
     except OSError:
         return "FINAL_EVIDENCE_PROTECTED"
-    if len(valid_higher) == 0:
+    if any(cnt > 1 for cnt in version_counts.values()):
+        return "AMBIGUOUS_VERSION_FAMILY"
+    if len(unique_higher) == 0:
         return "FINAL_EVIDENCE_PROTECTED"
-    if len(valid_higher) == 1:
+    if len(unique_higher) == 1:
         return "ROLLBACK_WINDOW_OPEN_PROTECTED"
     return None
 
@@ -564,6 +567,8 @@ def run_archive_old(
     if target_st_err is not None or target_st is None:
         return _fail(target_st_err or "UNREADABLE_FILE", can_move=False)
     target_fid = _file_identity(target_st)
+    if target_fid is None:
+        return _fail("FILE_IDENTITY_UNAVAILABLE", can_move=False)
 
     target_raw, _tr, tr_err = read_restricted_bytes(
         root, norm_target, allowed_zones=_WARM_ARCHIVE_ZONES, max_bytes=_MAX_SCAN_BYTES
@@ -755,31 +760,95 @@ def run_archive_old(
     }, exit_code_for(PASS)
 
 
-def _extract_structured_cold_meta(rel_posix: str, raw: bytes) -> tuple[str | None, str | None, str | None]:
-    """Extract explicit structured `(date_basis, succession_kind, succession_value)` metadata only."""
+def _extract_structured_cold_meta(rel_posix: str, raw: bytes) -> dict[str, object]:
+    """Extract unique non-fence structured cold-archive metadata, flagging invalid or conflicting declarations."""
+    empty: dict[str, object] = {
+        "date_basis": None,
+        "direct_successor": None,
+        "subsequent_batch": None,
+        "meta_issues": [],
+    }
     if not rel_posix.casefold().endswith(".md"):
-        return None, None, None
+        return empty
     try:
         head = raw[:8192].decode("utf-8-sig", errors="ignore")
     except Exception:
-        return None, None, None
+        return empty
 
+    valid_dates: set[str] = set()
+    invalid_date_found = False
+    direct_values: dict[str, str] = {}
+    batch_values: dict[str, str] = {}
+    active_fence: tuple[str, int] | None = None
+
+    for raw_line in head.splitlines():
+        stripped = raw_line.strip()
+        if active_fence is not None:
+            fc, fl = active_fence
+            if re.match(rf"^{re.escape(fc)}{{{fl},}}\s*$", stripped):
+                active_fence = None
+            continue
+        m_fence = _FENCE_OPEN_RE.match(stripped)
+        if m_fence:
+            marker, info = m_fence.group(1), m_fence.group(2)
+            if marker[0] != "`" or "`" not in info:
+                active_fence = (marker[0], len(marker))
+                continue
+
+        m_date = _META_DATE_LINE_RE.match(raw_line)
+        if m_date:
+            raw_date = m_date.group(1).strip()
+            if _ISO_DATE_EXACT_RE.fullmatch(raw_date):
+                try:
+                    date.fromisoformat(raw_date)
+                    valid_dates.add(raw_date)
+                except ValueError:
+                    invalid_date_found = True
+            else:
+                invalid_date_found = True
+            continue
+
+        m_succ = _META_SUCC_LINE_RE.match(raw_line)
+        if m_succ:
+            val = m_succ.group(1).strip()
+            if val:
+                direct_values[val.casefold()] = val
+            continue
+
+        m_batch = _META_BATCH_LINE_RE.match(raw_line)
+        if m_batch:
+            val = m_batch.group(1).strip()
+            if val:
+                batch_values[val.casefold()] = val
+            continue
+
+    meta_issues: list[str] = []
     date_basis: str | None = None
-    m_date = _META_DATE_RE.search(head)
-    if m_date:
-        try:
-            date.fromisoformat(m_date.group(1))
-            date_basis = m_date.group(1)
-        except ValueError:
-            date_basis = None
+    if invalid_date_found:
+        meta_issues.append("INVALID_DATE_BASIS")
+    elif len(valid_dates) > 1:
+        meta_issues.append("CONFLICTING_DATE_BASIS")
+    elif len(valid_dates) == 1:
+        date_basis = next(iter(valid_dates))
 
-    m_succ = _META_SUCC_RE.search(head)
-    if m_succ:
-        return date_basis, "direct_successor", m_succ.group(1).strip()
-    m_batch = _META_BATCH_RE.search(head)
-    if m_batch:
-        return date_basis, "subsequent_batch", m_batch.group(1).strip()
-    return date_basis, None, None
+    direct_successor: str | None = None
+    if len(direct_values) > 1:
+        meta_issues.append("CONFLICTING_SUCCESSION_METADATA")
+    elif len(direct_values) == 1:
+        direct_successor = next(iter(direct_values.values()))
+
+    subsequent_batch: str | None = None
+    if len(batch_values) > 1:
+        meta_issues.append("CONFLICTING_BATCH_METADATA")
+    elif len(batch_values) == 1:
+        subsequent_batch = next(iter(batch_values.values()))
+
+    return {
+        "date_basis": date_basis,
+        "direct_successor": direct_successor,
+        "subsequent_batch": subsequent_batch,
+        "meta_issues": meta_issues,
+    }
 
 
 def _classify_cold_item(rel_posix: str) -> str:
@@ -836,6 +905,11 @@ def run_archive_plan(
     if arch_err is not None or arch_rel_path is None:
         return _fail(arch_err or "PATH_ESCAPE", can_move=False)
 
+    # Reject frozen project targets from index metadata BEFORE walking or reading any body bytes.
+    frozen_files, frozen_dirs = _build_frozen_scope(layout_res)
+    if _is_in_frozen_scope(arch_rel_path.as_posix(), frozen_files, frozen_dirs):
+        return _fail("FROZEN_PROJECT_TARGET_BLOCKED", can_move=False)
+
     out_raw = Path(out_str)
     if not out_raw.name or out_raw.name in (".", "..") or has_control_chars(out_str):
         return _fail("INVALID_OUTPUT_PATH", can_move=False)
@@ -864,6 +938,18 @@ def run_archive_plan(
         evidence_issues_set.add("PLAN_EMPTY")
 
     for _abs_p, rel in walked:
+        if _is_in_frozen_scope(rel, frozen_files, frozen_dirs):
+            items.append(
+                {
+                    "rel_path": rel,
+                    "status": "SKIPPED_FROZEN",
+                    "reason": "FROZEN_PROJECT_SKIPPED",
+                    "can_move": False,
+                }
+            )
+            evidence_issues_set.add("FROZEN_ITEMS_EXCLUDED_COVERAGE_INCOMPLETE")
+            continue
+
         raw, norm_rel, r_err = read_restricted_bytes(root, rel, allowed_zones=_PLAN_ZONES, max_bytes=_MAX_SCAN_BYTES)
         if r_err is not None or raw is None or norm_rel is None:
             items.append({"rel_path": rel, "status": UNKNOWN, "reason": r_err or "UNREADABLE_FILE", "can_move": False})
@@ -871,14 +957,22 @@ def run_archive_plan(
             continue
 
         category = _classify_cold_item(norm_rel)
-        date_basis, succ_kind, succ_val = _extract_structured_cold_meta(norm_rel, raw)
-        item_issues: list[str] = []
+        meta = _extract_structured_cold_meta(norm_rel, raw)
+        date_basis: str | None = meta["date_basis"]  # type: ignore[assignment]
+        direct_successor: str | None = meta["direct_successor"]  # type: ignore[assignment]
+        subsequent_batch: str | None = meta["subsequent_batch"]  # type: ignore[assignment]
+        meta_issues: list[str] = meta["meta_issues"]  # type: ignore[assignment]
+
+        item_issues: list[str] = list(meta_issues)
+        for mi in meta_issues:
+            evidence_issues_set.add(mi)
         age_days: int | None = None
         retention_stage: str | None = None
 
         if date_basis is None:
-            item_issues.append("DATE_BASIS_MISSING")
-            evidence_issues_set.add("DATE_BASIS_MISSING")
+            if "INVALID_DATE_BASIS" not in meta_issues and "CONFLICTING_DATE_BASIS" not in meta_issues:
+                item_issues.append("DATE_BASIS_MISSING")
+                evidence_issues_set.add("DATE_BASIS_MISSING")
         elif today_dt is not None:
             basis_dt = date.fromisoformat(date_basis)
             if basis_dt > today_dt:
@@ -891,12 +985,29 @@ def run_archive_plan(
                     item_issues.append("RETENTION_PERIOD_NOT_MET")
                     evidence_issues_set.add("RETENTION_PERIOD_NOT_MET")
 
-        if category == "temp_card" and succ_kind != "direct_successor":
-            item_issues.append("SUCCESSION_OR_BATCH_MISSING")
-            evidence_issues_set.add("SUCCESSION_OR_BATCH_MISSING")
-        elif category != "temp_card" and succ_kind is None:
-            item_issues.append("SUCCESSION_OR_BATCH_MISSING")
-            evidence_issues_set.add("SUCCESSION_OR_BATCH_MISSING")
+        if category == "temp_card":
+            if direct_successor is None and "CONFLICTING_SUCCESSION_METADATA" not in meta_issues:
+                item_issues.append("DIRECT_SUCCESSOR_MISSING")
+                evidence_issues_set.add("DIRECT_SUCCESSOR_MISSING")
+            succ_kind = "direct_successor" if direct_successor else ("subsequent_batch" if subsequent_batch else None)
+            succ_present = bool(direct_successor)
+        elif category == "versioned_old":
+            if subsequent_batch is None and "CONFLICTING_BATCH_METADATA" not in meta_issues:
+                item_issues.append("SUBSEQUENT_BATCH_MISSING")
+                evidence_issues_set.add("SUBSEQUENT_BATCH_MISSING")
+            succ_kind = "subsequent_batch" if subsequent_batch else ("direct_successor" if direct_successor else None)
+            succ_present = bool(subsequent_batch)
+        else:
+            if (
+                subsequent_batch is None
+                and direct_successor is None
+                and "CONFLICTING_BATCH_METADATA" not in meta_issues
+                and "CONFLICTING_SUCCESSION_METADATA" not in meta_issues
+            ):
+                item_issues.append("SUCCESSION_OR_BATCH_MISSING")
+                evidence_issues_set.add("SUCCESSION_OR_BATCH_MISSING")
+            succ_kind = "subsequent_batch" if subsequent_batch else ("direct_successor" if direct_successor else None)
+            succ_present = bool(subsequent_batch or direct_successor)
 
         items.append(
             {
@@ -907,7 +1018,9 @@ def run_archive_plan(
                 "date_basis": date_basis,
                 "date_source": "structured_metadata" if date_basis else None,
                 "succession_kind": succ_kind,
-                "succession_present": bool(succ_val),
+                "succession_present": succ_present,
+                "direct_successor_present": bool(direct_successor),
+                "subsequent_batch_present": bool(subsequent_batch),
                 "age_days": age_days,
                 "retention_stage": retention_stage,
                 "retention_threshold_days": 30 if category == "temp_card" else 90,
