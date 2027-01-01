@@ -6,9 +6,9 @@ You spend an afternoon working with an AI assistant, then start a new conversati
 
 It is a local-first knowledge system for personal preferences, project progress, decisions, and useful experience. You can read it with any text editor, use it with an assistant that has permission to read your files, or work with it without AI at all. No background memory service, vector database, plugin, or AI account is required for the basic experience.
 
-[**Download v1.3.2**](https://github.com/xwb15910567882/plainvault/archive/refs/tags/v1.3.2.zip) · [**Try the English quick start**](docs/quickstart.en.md) · [Watch the walkthrough (English narration, English & Chinese captions)](https://github.com/xwb15910567882/plainvault/releases/download/v1.3.2/PlainVault-demo-bilingual.mp4) · [Feedback and contributions](CONTRIBUTING.en.md) · [中文介绍](README.md) · [MIT license](LICENSE)
+[**Download v1.3.3**](https://github.com/xwb15910567882/plainvault/archive/refs/tags/v1.3.3.zip) · [**Try the English quick start**](docs/quickstart.en.md) · [Watch the walkthrough (English narration, English & Chinese captions)](https://github.com/xwb15910567882/plainvault/releases/download/v1.3.2/PlainVault-demo-bilingual.mp4) · [Feedback and contributions](CONTRIBUTING.en.md) · [中文介绍](README.md) · [MIT license](LICENSE)
 
-> **Release note:** v1.3.2 adds the bilingual onboarding guides, interactive demos and feedback templates. Its core tools are unchanged from v1.3.1. Existing knowledge bases do not need to be reinitialized or migrated to try the guide.
+> **Release note:** v1.3.3 improves long-text search previews, guidance in the two built-in skills, and project handoffs. Existing knowledge bases do not need to be reinitialized or migrated, and there are no new dependencies. The v1.3.2 bilingual guides and walkthrough remain available.
 >
 > **Language note:** the bundled examples, rule files, some exact section names, and the optional desktop interface are currently in Chinese. The English guides explain the first experience; they do not constitute a fully localized product. English-speaking users' experience still needs independent feedback.
 

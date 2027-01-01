@@ -10,9 +10,9 @@
 
 不必另装一套常驻记忆服务、向量数据库或插件才能开始。下载示例，解压，用文本编辑器或 Obsidian 就能读。可选工具是为了以后少花时间找资料、核对版本和维护知识库，不是使用本心库的必备条件。
 
-[**下载最新版 v1.3.2 示例包**](https://github.com/xwb15910567882/plainvault/archive/refs/tags/v1.3.2.zip) · [3–5 分钟动手体验](docs/quickstart.md) · [实操视频（英文旁白，中英双语字幕）](https://github.com/xwb15910567882/plainvault/releases/download/v1.3.2/PlainVault-demo-bilingual.mp4) · [完整指南](docs/workflow.md) · [版本变化](CHANGELOG.md) · [MIT 许可](LICENSE)
+[**下载最新版 v1.3.3 示例包**](https://github.com/xwb15910567882/plainvault/archive/refs/tags/v1.3.3.zip) · [3–5 分钟动手体验](docs/quickstart.md) · [实操视频（英文旁白，中英双语字幕）](https://github.com/xwb15910567882/plainvault/releases/download/v1.3.2/PlainVault-demo-bilingual.mp4) · [完整指南](docs/workflow.md) · [版本变化](CHANGELOG.md) · [MIT 许可](LICENSE)
 
-> **版本提示：** v1.3.2 改进新手试用、双语介绍及反馈入口；核心代码与 v1.3.1 相同，建议使用 v1.3.0 三端收工扩展的用户选用修复后的版本。现有知识库无需重新初始化。英文指南和演示可用，但部分示例、固定栏目名称及可选工具界面仍以中文为主，尚未完成全量国际化。
+> **版本提示：** v1.3.3 改进项目内长文本搜索摘要，完善日常接续和规则审核两项内置技能，以及按需接续指引。现有知识库无需重新初始化或迁移，无新增依赖；v1.3.2 双语试用及实操视频仍可使用。英文指南和演示可用，但部分示例、固定栏目名称及可选工具界面仍以中文为主，尚未完成全量国际化。
 
 ## 第一次来？先试一次，不用装任何东西
 
