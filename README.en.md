@@ -66,6 +66,8 @@ python -B -X utf8 -m ops lint --root vault --gate
 python -B -X utf8 -m ops check-skills --root .
 ~~~
 
+For literal search inside one active registered project, `ops search` centers long-line snippets on the matched terms within a bounded window (favoring the first query term if matches span too far). It separates snippet truncation (`snippet_truncated`) from scan coverage (`coverage_complete`), so limited or skipped results never mean the entire library has no match. See the Chinese [workflow guide](docs/workflow.md) for the four-layer skill check and [handoff guide](docs/handoff.md) for low-noise continuation notes.
+
 The personal-profile reader can return the declared section names, then one exact approved section. The Chinese section heading in the second command must match the bundled template; it is not an English command alias.
 
 ~~~sh

@@ -129,7 +129,7 @@ python -B -m ops outline --root vault --project community --file CURRENT.md
 python -B -m ops search --root vault --project community --query "报名"
 ~~~
 
-- **检查与查找：** lint 在声明范围内检查入口、链接、版本链、收件和冲突等问题；PASS 退出码 0，WARN 或 UNKNOWN 为 1，FAIL 或参数错误为 2。旧 doctor 仍允许 WARN 返回 0。可定向读取标题、小节、活跃项目内字面搜索，截断或跳过不能证明全库没有相关内容。
+- **检查与查找：** lint 在声明范围内检查入口、链接、版本链、收件和冲突等问题；PASS 退出码 0，WARN 或 UNKNOWN 为 1，FAIL 或参数错误为 2。旧 doctor 仍允许 WARN 返回 0。可定向读取标题、精确小节，或在单个活跃项目内做字面搜索；长行会围绕实际命中词展示有界原文窗口（多词跨度过大时优先首词），并明确区分单条摘要截短（`snippet_truncated`）与覆盖完整性（`coverage_complete`），截断或跳过不能证明全库没有相关内容。
 - **保护原件：** safe-write 默认只预检，实际覆写需明确批准、库外备份和源/目标文件摘要。写后回读核对。用户自行决定哪些变更有效，工具通过不等于获得许可。
 - **恢复与维护：** 用户可手工运行或自行配置定时只读 lint。外部备份工具负责独立快照和恢复，verify-restore 核对恢复副本与冻结源文件的字节一致性。
 
@@ -150,8 +150,8 @@ init 只生成独立知识库和必要入口，不是重新复制整套程序与
 | 我想做什么 | 入口 |
 |---|---|
 | 了解个人档案、隐私与候选复核 | [个人档案](vault/personal/USER.md) · [候选整理](closeout/README.md) · [改动单](vault/templates/personal-change.md) |
-| 建项目、读规则、选模板 | [上手工作流](docs/workflow.md) · [技能索引](SKILLS-INDEX.md) |
-| 换助手、无本地读权、人工交接 | [交接与隐私](docs/handoff.md) · [离线工具](offline/README.md) |
+| 建项目、读规则、选模板、技能四层核验 | [上手工作流](docs/workflow.md) · [技能索引](SKILLS-INDEX.md) |
+| 换助手、低噪声接续、无本地读权 | [交接与隐私](docs/handoff.md) · [离线工具](offline/README.md) |
 | 核对正式版本、保留批准依据 | [版本管理指南](docs/g1-guide.md) · [G1 命令](g1/README.md) |
 | 跨设备接续、配置同步与只读日检 | [同步与定时参考](docs/sync-and-schedule.md) |
 | 核验独立恢复副本、盘点历史版本 | [备份与恢复对账](docs/recovery.md) · [归档指南](docs/cold-archive.md) |

@@ -159,13 +159,28 @@ python -B -m ops triage-preview --root vault --target-dir projects/community/dra
 阻塞与未知项：<缺失路径、UNKNOWN、CURRENT_UNVERIFIED 等>
 ```
 
-### 6.3 配套技能使用与加载边界
+### 6.3 配套技能使用、四层验收与更新边界
 
 本包在 `skills/` 提供两份通用适配技能：
 - [knowledge-system-workflow](../skills/knowledge-system-workflow/SKILL.md)
 - [project-governance-workflow](../skills/project-governance-workflow/SKILL.md)
 
-按目标客户端的实际技能发现机制复制到其对应位置后，必须独立验证客户端是否真正加载该技能；**文件存在不等于已加载，已加载也不等于自动授予修改、同步、上传或删除权限**。
+按目标客户端的实际技能发现机制复制到其对应位置后，须按以下**四层分列评价**（不同宿主与版本分别记录，未覆盖平台一律标 `UNKNOWN`）：
+
+1. **文件放置与校验**：确认路径与校验和一致（`python -B -m ops check-skills --root .`）。**文件存在不等于已加载**。
+2. **显式读取生效**：在新会话中明确指示读取对应 `SKILL.md`，确认助手理解职责与红线。
+3. **宿主原生自动发现**：不点名路径，验证宿主是否原生发现并加载该技能（未实测标 `UNKNOWN`）。
+4. **实际执行与正/反例**：至少核对 1 个应触发例、1 个边界例与 1 个不触发例（如普通问答不读库、讨论触发词不执行），并确认未越权写入。**已加载也不等于自动授予修改、同步、上传或删除权限**。
+
+轻量跨宿主验收记录示例（可就地附在既有回执中，不另建台账）：
+
+| 宿主 / 版本 | 放置校验 | 显式读取 | 原生发现 | 正/反例实测 | 权限与备注 |
+|---|---|---|---|---|---|
+| 某客户端 vX.Y（示例） | PASS | PASS | UNKNOWN | PASS（触发/不触发各 1） | 仅草稿读写，未实测自动加载 |
+
+**单一源更新与第三方准入原则**：
+- 本包 `skills/` 与 `SKILLS-INDEX.md` 为唯一维护源；更新技能前必须先核对来源、许可、版本、差异与校验和并保留回退副本，**禁止静默覆盖唯一源**；遇同名冲突或来源未知时保留原件、停止覆盖、不自动删除。
+- 引入外部第三方技能或工具时，先核验开源许可、数据边界与维护成本，优先引用官方链接按需选用；**不复制无许可原件、不强绑特定客户端或厂商**，并维持“不挂载默认客户端 Hooks”的既有结论。
 
 ---
 
@@ -209,6 +224,9 @@ python -B -m ops triage-preview --root vault --target-dir projects/community/dra
     - 本地声明：`python -B -m ops brief confirm --root vault --current projects/community/CURRENT.md --out-dir <库外镜像目录> --revision <64位大写摘要> --record <库外确认记录.json>`（**仅允许新建**；相同声明免写，既有异内容或指向镜像一律拒绝；仅本地人工声明，不联网、不证明云端一致）
   - **发布后回读语义与隐私边界**：若返回 `PUBLISHED_READBACK_UNVERIFIED`（`published: true`、`readback_verified: false`），表示文件已落盘但回读未核实，请人工核对现场。内置私人路径守卫仅拦截明显主机盘符、UNC、家目录及私人配置目录段，**不等于自动脱敏保证**；分享前仍须人工核验相对项目名与正文内容。
 - **统一限制**：工具入口见 [使用说明](../README.md)。同步客户端、真实备份服务、云端自动上传、后台自动采集钩子和**默认客户端 Hooks**（A8 试点未通过不部署结论）均未集成。后台维护与 Agent 脚本不依赖运行中的图形客户端 CLI；不预装分词 `.dll`、向量库或常驻文件监视器；`.base` 等视图文件仅限用户前台自用，不作权威状态源。
+- **按需切片与活跃区字面检索（`ops outline` / `ops read-section` / `ops search`）**：
+  - `ops outline` 忽略代码块 `#` 输出标题树；`ops read-section` 仅精确匹配标题（无前缀兜底）。
+  - `ops search` 仅在单个已登记活跃项目内做纯标准库字面扫描（排除历史、个人与超大文件）。当命中行过长超过 `--max-snippet-chars` 时，摘要围绕实际命中词返回有界连续原文窗口（大小写折叠边界映回原文；多词跨度过大时优先首词窗口），并明确区分 `snippet_truncated`（单条摘要截短）与 `coverage_complete`（本次扫描覆盖是否完整，受 `hit_limit_reached`、`skipped_oversized`、`skipped_unreadable` 影响）。**覆盖不足时不得当作全库无结果。**
 - **未核实范围**：本入口包尚未在真实外部多客户端（如不同桌面端/移动端同步客户端）、真实 Kopia 备份介质或公开远端环境中执行端到端验收；当前主验收环境为 Windows + Python 3.12+。
 
 ## 9. 在独立副本复验工具（可选）
