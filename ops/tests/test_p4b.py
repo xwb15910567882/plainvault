@@ -161,6 +161,34 @@ class P4bTests(unittest.TestCase):
         self.assertEqual(c_hl, 1)
         self.assertEqual(p_hl["reason"], "HARDLINK_DETECTED")
 
+    def test_search_window_and_coverage(self) -> None:
+        doc = self.vault / "projects/community/window.md"
+        line = "ß" * 300 + "Straße 编号K93" + "尾" * 60
+        doc.write_text(line + "\n" + line, encoding="utf-8")
+        def search(query):
+            return run_search(str(self.vault), "community", query,
+                              max_hits=1, max_snippet_chars=24)
+
+        result, code = search("编号K93 STRASSE")
+        self.assertEqual(code, 0)
+        hit = result["hits"][0]
+        self.assertIn("Straße 编号K93", hit["snippet"])
+        self.assertIn(hit["snippet"], line)
+        self.assertLessEqual(len(hit["snippet"]), 24)
+        self.assertEqual(hit["line"], 1)
+        self.assertTrue(result["snippet_truncated"])
+        self.assertTrue(result["hit_limit_reached"])
+        self.assertFalse(result["coverage_complete"])
+        doc.write_text("K93start" + "甲" * 100 + "K93end", encoding="utf-8")
+        far, _ = search("K93end K93start")
+        self.assertIn("K93end", far["hits"][0]["snippet"])
+        self.assertTrue(far["coverage_complete"])
+        self.assertTrue(far["snippet_truncated"])
+        missing, _ = search("neverK93")
+        self.assertEqual(missing["hits"], [])
+        self.assertTrue(missing["coverage_complete"])
+        self.assertNotEqual(search("  ")[1], 0)
+
     def test_reader_outline_exact_section_search_and_isolation(self) -> None:
         idx = self.vault / "AI-INDEX.md"
         idx.write_text(

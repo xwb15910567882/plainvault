@@ -350,6 +350,30 @@ def run_read_section(
     }, exit_code_for(PASS)
 
 
+def _match_window(text: str, terms: list[str], limit: int) -> str:
+    """Return a contiguous original slice, favouring the first query term."""
+    folded = text.casefold()
+    starts = [folded.index(term) for term in terms]
+    left = min(starts)
+    right = max(pos + len(term) for pos, term in zip(starts, terms))
+    # Folding can expand a character (ß -> ss). Map just the needed
+    # boundaries without allocating an offset table for a long line.
+    offset = lo = first = 0
+    for i, char in enumerate(text):
+        end = offset + len(char.casefold())
+        if offset <= left < end:
+            lo = i
+        if offset <= starts[0] < end:
+            first = i
+        if end >= right:
+            if i + 1 - lo > limit:
+                return text[first:first + limit]
+            start = max(0, min(lo - (limit - (i + 1 - lo)) // 2, len(text) - limit))
+            return text[start:start + limit]
+        offset = end
+    raise AssertionError("missing matched span")
+
+
 def run_search(
     root_str: str,
     project_id: str,
@@ -418,7 +442,7 @@ def run_search(
                 break
             snip = line.strip()
             if len(snip) > snip_limit:
-                snip = snip[:snip_limit]
+                snip = _match_window(snip, terms, snip_limit)
                 snippet_truncated = True
             hits.append({"file_rel": norm_rel, "line": line_no, "snippet": snip})
         if hit_limit_reached:
