@@ -129,7 +129,7 @@ python -B -m ops outline --root vault --project community --file CURRENT.md
 python -B -m ops search --root vault --project community --query "报名"
 ~~~
 
-- **检查与查找：** lint 在声明范围内检查入口、链接、版本链、收件和冲突等问题；PASS 退出码 0，WARN 或 UNKNOWN 为 1，FAIL 或参数错误为 2。旧 doctor 仍允许 WARN 返回 0。可定向读取标题、精确小节，或在单个活跃项目内做字面搜索；长行会围绕实际命中词展示有界原文窗口（多词跨度过大时优先首词），并明确区分单条摘要截短（`snippet_truncated`）与覆盖完整性（`coverage_complete`），截断或跳过不能证明全库没有相关内容。
+- **检查与查找：** lint 在声明范围内检查入口、链接、版本链、收件和冲突等问题；PASS 退出码 0，WARN 或 UNKNOWN 为 1，FAIL 或参数错误为 2。旧 doctor 仍允许 WARN 返回 0。可定向读取标题、精确小节，或在单个活跃项目内做字面搜索；长行会围绕实际命中词展示有界原文窗口（多词跨度过大时优先首词）。`snippet_truncated` 是响应顶层字段，值为 `true` 表示至少一条返回摘要被截短，无法据此判断具体哪一条。扫描范围是否完整请看 `coverage_complete`。
 - **保护原件：** safe-write 默认只预检，实际覆写需明确批准、库外备份和源/目标文件摘要。写后回读核对。用户自行决定哪些变更有效，工具通过不等于获得许可。
 - **恢复与维护：** 用户可手工运行或自行配置定时只读 lint。外部备份工具负责独立快照和恢复，verify-restore 核对恢复副本与冻结源文件的字节一致性。
 

@@ -226,7 +226,7 @@ python -B -m ops triage-preview --root vault --target-dir projects/community/dra
 - **统一限制**：工具入口见 [使用说明](../README.md)。同步客户端、真实备份服务、云端自动上传、后台自动采集钩子和**默认客户端 Hooks**（A8 试点未通过不部署结论）均未集成。后台维护与 Agent 脚本不依赖运行中的图形客户端 CLI；不预装分词 `.dll`、向量库或常驻文件监视器；`.base` 等视图文件仅限用户前台自用，不作权威状态源。
 - **按需切片与活跃区字面检索（`ops outline` / `ops read-section` / `ops search`）**：
   - `ops outline` 忽略代码块 `#` 输出标题树；`ops read-section` 仅精确匹配标题（无前缀兜底）。
-  - `ops search` 仅在单个已登记活跃项目内做纯标准库字面扫描（排除历史、个人与超大文件）。当命中行过长超过 `--max-snippet-chars` 时，摘要围绕实际命中词返回有界连续原文窗口（大小写折叠边界映回原文；多词跨度过大时优先首词窗口），并明确区分 `snippet_truncated`（单条摘要截短）与 `coverage_complete`（本次扫描覆盖是否完整，受 `hit_limit_reached`、`skipped_oversized`、`skipped_unreadable` 影响）。**覆盖不足时不得当作全库无结果。**
+  - `ops search` 仅在单个已登记活跃项目内做纯标准库字面扫描（排除历史、个人与超大文件）。当命中行过长超过 `--max-snippet-chars` 时，摘要围绕实际命中词返回有界连续原文窗口（大小写折叠边界映回原文；多词跨度过大时优先首词窗口）。`snippet_truncated` 位于响应顶层，不在各条 `hits` 中。值为 `true` 表示本次返回的摘要中至少有一条被截短。即使摘要被截短，`coverage_complete` 仍可能为 `true`。后者表示本次扫描覆盖是否完整，受 `hit_limit_reached`、`skipped_oversized`、`skipped_unreadable` 影响。**覆盖不足时不得当作全库无结果。**
 - **未核实范围**：本入口包尚未在真实外部多客户端（如不同桌面端/移动端同步客户端）、真实 Kopia 备份介质或公开远端环境中执行端到端验收；当前主验收环境为 Windows + Python 3.12+。
 
 ## 9. 在独立副本复验工具（可选）
